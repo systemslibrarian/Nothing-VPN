@@ -292,6 +292,21 @@ val generateWorldMap = tasks.register<GenerateWorldMap>("generateWorldMap") {
 }
 tasks.named("preBuild") { dependsOn(generateWorldMap) }
 
+// BuildCommitmentsTest reads these files as text when it runs (the privacy notice, the third-party
+// notices, the dependency list, the manifest and every URL in the sources). Declaring them as inputs
+// makes a change to any of them re-run the tests instead of reusing an up-to-date result.
+tasks.withType<Test>().configureEach {
+  inputs.files(
+    rootProject.file("PRIVACY.md"),
+    rootProject.file("THIRD_PARTY_NOTICES.md"),
+    rootProject.file("gradle/libs.versions.toml"),
+    project.buildFile,
+    project.file("src/main/AndroidManifest.xml")
+  ).withPropertyName("commitmentDocuments").withPathSensitivity(PathSensitivity.RELATIVE)
+  inputs.dir(project.file("src/main/java"))
+    .withPropertyName("commitmentSources").withPathSensitivity(PathSensitivity.RELATIVE)
+}
+
 dependencies {
   // Only the checksum-verified Xray core. Nothing else placed in libs/ is picked up.
   implementation(files(libV2rayFile))
