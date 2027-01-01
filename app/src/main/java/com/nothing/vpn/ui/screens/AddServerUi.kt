@@ -320,7 +320,7 @@ private fun AddManualServerDialog(
         text = {
             Column {
                 Text(
-                    "Paste a WireGuard .conf or a vless://, trojan://, ss://, vmess://, hysteria2://, tuic://, wireguard://, socks5:// or http://host:port link (one per line).",
+                    "Paste a WireGuard .conf or a vless://, trojan://, ss://, vmess://, hysteria2://, wireguard://, socks5:// or http://host:port link (one per line).",
                     style = NothingText.Small,
                     color = NothingInk
                 )

@@ -20,6 +20,14 @@ class V2RayParserTest {
 
     private val parser = V2RayParserAndFetcher()
 
+    private fun runtimeJson(
+        baseJson: String,
+        settings: AppSettingsState,
+        hasGeoAssets: Boolean = false
+    ): String = requireNotNull(parser.applyRuntimeSettingsToXrayJson(baseJson, settings, hasGeoAssets)) {
+        "a valid configuration must be accepted"
+    }
+
     @Test
     fun `parses VLESS Reality URI with public key, sni, shortId, and flow`() {
         val uri = "vless://11111111-2222-3333-4444-555555555555@185.216.34.12:443?security=reality&encryption=none&pbk=TEST_PUBLIC_KEY&headerType=none&fp=chrome&type=tcp&flow=xtls-rprx-vision&sni=www.cloudflare.com&sid=ab12cd34#%F0%9F%87%A9%F0%9F%87%AA%20Germany%20Reality"
@@ -116,7 +124,7 @@ class V2RayParserTest {
             tunMode = false,
             ipv6Enabled = true
         )
-        val runtime = JSONObject(parser.applyRuntimeSettingsToXrayJson(baseJson, settings))
+        val runtime = JSONObject(runtimeJson(baseJson, settings))
 
         val dnsServers = runtime.getJSONObject("dns").getJSONArray("servers")
         assertEquals("9.9.9.9", dnsServers.getString(0))
@@ -159,7 +167,9 @@ class V2RayParserTest {
         assertEquals("tls", stream.getString("security"))
         assertEquals("my-hy2-secret", stream.getJSONObject("hysteriaSettings").getString("auth"))
         assertEquals("h3", stream.getJSONObject("tlsSettings").getJSONArray("alpn").getString(0))
-        assertTrue(stream.getJSONObject("tlsSettings").getBoolean("allowInsecure"))
+        // The link asks to skip certificate checks ("insecure=1"). The bundled Xray core refuses to
+        // start with such a configuration, so the request is never written into it.
+        assertFalse(stream.getJSONObject("tlsSettings").has("allowInsecure"))
 
         val udpMasks = stream.getJSONObject("finalmask").getJSONArray("udp")
         assertEquals(2, udpMasks.length())
@@ -200,7 +210,7 @@ class V2RayParserTest {
             tunMode = true,
             ipv6Enabled = false
         )
-        val runtime = JSONObject(parser.applyRuntimeSettingsToXrayJson(invertedJson, settings))
+        val runtime = JSONObject(runtimeJson(invertedJson, settings))
 
         val outbounds = runtime.getJSONArray("outbounds")
         assertEquals("my-vless", outbounds.getJSONObject(0).getString("tag"))
@@ -230,7 +240,7 @@ class V2RayParserTest {
             ipv6Enabled = false,
             mtu = 1400
         )
-        val runtime = JSONObject(parser.applyRuntimeSettingsToXrayJson(baseJson, settings))
+        val runtime = JSONObject(runtimeJson(baseJson, settings))
 
         val rules = runtime.getJSONObject("routing").getJSONArray("rules")
         val hasQuicRule = (0 until rules.length()).any { rules.getJSONObject(it).optString("port") == "443" }
@@ -249,7 +259,7 @@ class V2RayParserTest {
     fun `root mode config names the TUN, marks and binds proxy and direct outbounds but not block`() {
         val uri = "vless://11111111-2222-3333-4444-555555555555@de.example.com:443?security=tls&type=tcp#Germany"
         val baseJson = parser.parseImportPayload(uri).first().rawConfigJson
-        val runtime = parser.applyRuntimeSettingsToXrayJson(baseJson, AppSettingsState(mtu = 1420))
+        val runtime = runtimeJson(baseJson, AppSettingsState(mtu = 1420))
         val root = JSONObject(com.nothing.vpn.vpn.RootXrayCore.buildConfig(runtime, "wlan0", 1420))
 
         val inbounds = root.getJSONArray("inbounds")
@@ -275,7 +285,7 @@ class V2RayParserTest {
         val uri = "vless://11111111-2222-3333-4444-555555555555@de.example.com:443?security=tls&type=tcp#Germany"
         val baseJson = parser.parseImportPayload(uri).first().rawConfigJson
         val settings = AppSettingsState(netShieldEnabled = true, customDnsEnabled = true, customDnsList = listOf("9.9.9.9"))
-        val dns = JSONObject(parser.applyRuntimeSettingsToXrayJson(baseJson, settings)).getJSONObject("dns").getJSONArray("servers")
+        val dns = JSONObject(runtimeJson(baseJson, settings)).getJSONObject("dns").getJSONArray("servers")
         assertEquals("94.140.14.14", dns.getString(0))
     }
 
@@ -285,7 +295,7 @@ class V2RayParserTest {
         val baseJson = parser.parseImportPayload(uri).first().rawConfigJson
 
         val settings = AppSettingsState(routingMode = "Bypass LAN & Domestic")
-        val runtime = JSONObject(parser.applyRuntimeSettingsToXrayJson(baseJson, settings))
+        val runtime = JSONObject(runtimeJson(baseJson, settings))
         val rules = runtime.getJSONObject("routing").getJSONArray("rules")
         assertEquals("direct", rules.getJSONObject(0).getString("outboundTag"))
 
@@ -395,7 +405,7 @@ class V2RayParserTest {
         val baseJson = parser.parseImportPayload(uri).first().rawConfigJson
 
         val irRuntime = JSONObject(
-            parser.applyRuntimeSettingsToXrayJson(
+            runtimeJson(
                 baseJson = baseJson,
                 settings = AppSettingsState(routingMode = "Bypass LAN & Domestic", domesticCountryCode = "IR"),
                 hasGeoAssets = true
@@ -417,7 +427,7 @@ class V2RayParserTest {
         assertTrue(domainList.contains("geosite:category-ir"))
 
         val cnRuntime = JSONObject(
-            parser.applyRuntimeSettingsToXrayJson(
+            runtimeJson(
                 baseJson = baseJson,
                 settings = AppSettingsState(routingMode = "Bypass LAN & Domestic", domesticCountryCode = "CN"),
                 hasGeoAssets = true

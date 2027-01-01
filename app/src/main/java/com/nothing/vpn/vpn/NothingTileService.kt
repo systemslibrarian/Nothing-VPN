@@ -1,5 +1,6 @@
 package com.nothing.vpn.vpn
 
+import android.annotation.SuppressLint
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -65,6 +66,7 @@ class NothingTileService : TileService() {
                 startActivityAndCollapse(pending)
             } else {
                 @Suppress("DEPRECATION")
+                @SuppressLint("StartActivityAndCollapseDeprecated")
                 startActivityAndCollapse(launchIntent)
             }
             return

@@ -1,0 +1,100 @@
+# Release checklist
+
+Run this on a real phone before publishing a release. Unit tests cover the logic; this covers what
+only a device can show. Record the phone, Android version and the result of each line in the
+release's pull request.
+
+Use a server you control, so you can watch what arrives. A second device on the same network with a
+packet capture (or the router's own) is needed for the lines marked **capture**.
+
+## Before you start
+
+- [ ] `./gradlew :app:testDebugUnitTest :app:lintDebug` passes.
+- [ ] The APK is signed with the release key: `apksigner verify --print-certs <file>.apk` shows
+      the same certificate SHA-256 as the previous release.
+- [ ] Installing over the previous release works and keeps saved servers and settings.
+
+## Addresses
+
+- [ ] Connected: a browser shows the server's IPv4 address, not the phone's.
+- [ ] Connected, IPv6 off (default), on a network with IPv6: an IPv6 test page reports no IPv6
+      address. **Capture** shows no IPv6 traffic to the test site.
+- [ ] Connected, IPv6 on, with a server that has IPv6: the page shows the server's IPv6 address.
+- [ ] Privacy Center › Check exit address reports **Passed** with the server's address.
+
+## DNS
+
+- [ ] Connected: a DNS leak test page lists only the resolver chosen in the app.
+- [ ] **Capture** shows no DNS packets from the phone to the network's own resolver for sites
+      opened in a browser.
+- [ ] NetShield on: a known ad domain does not resolve.
+- [ ] Android Private DNS set to a hostname: connecting still works, and Privacy Center says so.
+
+## Kill switch
+
+- [ ] Always-on VPN and *Block connections without VPN* on: Privacy Center shows both as **On**
+      (source: Android) while connected.
+- [ ] Force-stop the app: other apps have no connectivity. **Capture** shows nothing leaving.
+- [ ] Stop the server: other apps have no connectivity until the tunnel is back.
+- [ ] Both off: Privacy Center shows the kill switch as **Off** and offers to open the setting.
+
+## Network changes and restarts
+
+- [ ] Wi-Fi to mobile data and back: the tunnel recovers without showing the phone's address.
+- [ ] Aeroplane mode on and off: reconnects.
+- [ ] Restart with Always-on VPN: the VPN is up before apps can connect.
+- [ ] Restart with auto-connect on and Always-on off: reconnects after unlock.
+
+## Servers and imports
+
+- [ ] One server of each kind connects: VLESS (REALITY and TLS), VMess, Trojan, Shadowsocks,
+      Hysteria2, WireGuard, SOCKS.
+- [ ] A link with `allowInsecure=1` to a server with an untrusted certificate does **not** connect,
+      and Privacy Center says the request was ignored.
+- [ ] A plain SOCKS server shows **NOT ENCRYPTED** in the list and a warning when connecting.
+- [ ] Connected through it, the home screen says **NOT ENCRYPTED** in amber, never "You are
+      protected", and the mode in Privacy Center and Settings carries the server warning.
+- [ ] An `http://` subscription link is refused with an explanation. It works after turning on
+      Plain HTTP subscriptions, and is refused again after turning it off.
+- [ ] QR scan, file import and paste each add a server.
+
+## Storage and logs
+
+- [ ] Release build, connected, browsing: `adb logcat` shows no site names or addresses from the
+      app (tags `GoLog`, `XrayVpnService`).
+- [ ] The in-app log and **Share logs** contain no passwords, IDs, keys or subscription tokens.
+- [ ] Copying a server or subscription link does not show its text in the clipboard preview
+      (Android 13 and newer).
+- [ ] History off (default): after a session, Usage shows nothing and
+      `adb shell run-as <package> ls shared_prefs` has no usage file with data (debug build).
+- [ ] History on, then off: earlier sessions are gone.
+- [ ] Online lookups off: **capture** shows no connection to ipwho.is, ipapi.co, api.ip.sb or
+      speed.cloudflare.com while opening the app, adding servers and testing them.
+- [ ] Connected in VPN mode: `adb shell ss -ltn` (or `netstat`) shows no listener on 10808 or 10809.
+
+## Split tunneling
+
+- [ ] An excluded app shows the phone's own address; other apps show the server's.
+- [ ] "Only selected apps": a selected app shows the server's address; others show the phone's.
+- [ ] Privacy Center shows **Some bypass** or **Selected only** with the right counts.
+
+## Performance
+
+- [ ] Download speed through a known-good server is within reach of the direct speed.
+- [ ] One hour connected and idle: battery use is in line with the previous release.
+- [ ] The notification's data counters move and match a transfer of known size.
+
+## Accessibility and display
+
+- [ ] TalkBack reads every control on Home, Servers, Settings and Privacy Center with a useful
+      label, and each Privacy Center line as one item.
+- [ ] Largest font size and display size: nothing is cut off on Home and Privacy Center.
+- [ ] Light, dark and OLED themes: state colours stay readable.
+
+## Supply chain
+
+- [ ] The release workflow ran from the tag, and `gh attestation verify` succeeds on a downloaded
+      APK.
+- [ ] `SHA256SUMS.txt` matches the downloaded files.
+- [ ] No dependency or GitHub Action changed since the last release without review.
+- [ ] If the Xray core changed: the steps in CONTRIBUTING.md were followed.

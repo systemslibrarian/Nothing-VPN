@@ -1,6 +1,7 @@
 package com.nothing.vpn.data
 
 import android.content.Context
+import com.nothing.vpn.BuildConfig
 import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
@@ -150,14 +151,26 @@ data class AppSettingsState(
     val customDnsEnabled: Boolean = false,
     val customDnsList: List<String> = emptyList(),
     val autoConnectBoot: Boolean = false,
-    val rootMode: Boolean = false
+    val rootMode: Boolean = false,
+    /** Ask third-party services for the device's public IP and for server locations. */
+    val onlineLookups: Boolean = true,
+    /** Keep connection history and data totals on the device. Off until the user turns it on. */
+    val usageHistoryEnabled: Boolean = false,
+    /** Allow subscriptions over unencrypted HTTP. */
+    val allowPlainHttpSubscriptions: Boolean = false
 ) {
     val activeSplitApps: Set<String>
         get() = if (bypassSelectedApps) splitExcludeApps else splitIncludeApps
 
+    /** Traffic to local network addresses goes around the tunnel. */
+    val bypassesLan: Boolean
+        get() = routingMode.contains(ROUTING_BYPASS_LAN, ignoreCase = true)
+
     companion object {
         const val DEFAULT_TEST_URL_ID = "google"
         const val DEFAULT_MTU = 1500
+        const val ROUTING_GLOBAL = "Global"
+        const val ROUTING_BYPASS_LAN = "Bypass LAN"
 
         val TEST_URLS = listOf(
             TestUrlOption("google", "Google", "https://www.gstatic.com/generate_204"),
@@ -214,9 +227,12 @@ data class ActiveTunnelSnapshot(
 )
 
 class VpnPreferencesStore(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences("v2ray_vpn_prefs", Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences("v2ray_vpn_prefs", Context.MODE_PRIVATE)
 
-    fun loadSettings(): AppSettingsState {
+    fun loadSettings(): AppSettingsState = readSettings().also { PrivacySwitches.apply(it) }
+
+    private fun readSettings(): AppSettingsState {
         val rawSubUrl = prefs.getString("active_sub_url", "")?.trim().orEmpty()
         val cleanSubUrl = if (rawSubUrl == AppSettingsState.LEGACY_DEFAULT_SUBSCRIPTION_URL) "" else rawSubUrl
         return AppSettingsState(
@@ -247,7 +263,18 @@ class VpnPreferencesStore(context: Context) {
             customDnsEnabled = prefs.getBoolean("custom_dns_enabled", false),
             customDnsList = loadLines("custom_dns_list"),
             autoConnectBoot = prefs.getBoolean("auto_connect_boot", false),
-            rootMode = prefs.getBoolean("root_mode", false)
+            // Root mode only exists in builds made with -ProotMode=true. Everywhere else the
+            // stored value is ignored, so a standard build can never take the root code path.
+            rootMode = BuildConfig.ROOT_MODE && prefs.getBoolean("root_mode", false),
+            onlineLookups = prefs.getBoolean("online_lookups", true),
+            // History is opt-in. Someone who already has history from an earlier version keeps it
+            // (and keeps recording) until they switch it off; nobody else starts recording.
+            usageHistoryEnabled = if (prefs.contains("usage_history_enabled")) {
+                prefs.getBoolean("usage_history_enabled", false)
+            } else {
+                UsageStore.hasStoredData(appContext)
+            },
+            allowPlainHttpSubscriptions = prefs.getBoolean("allow_plain_http_subscriptions", false)
         )
     }
 
@@ -291,7 +318,11 @@ class VpnPreferencesStore(context: Context) {
             .putString("custom_dns_list", state.customDnsList.joinToString("\n"))
             .putBoolean("auto_connect_boot", state.autoConnectBoot)
             .putBoolean("root_mode", state.rootMode)
+            .putBoolean("online_lookups", state.onlineLookups)
+            .putBoolean("usage_history_enabled", state.usageHistoryEnabled)
+            .putBoolean("allow_plain_http_subscriptions", state.allowPlainHttpSubscriptions)
             .apply()
+        PrivacySwitches.apply(state)
     }
 
     fun saveActiveTunnelSnapshot(snapshot: ActiveTunnelSnapshot) {
@@ -465,13 +496,18 @@ interface VpnDao {
 @Database(
     entities = [ServerEntity::class, SubscriptionEntity::class],
     version = 9,
-    exportSchema = false
+    exportSchema = true
 )
 abstract class VpnDatabase : RoomDatabase() {
     abstract fun vpnDao(): VpnDao
 
     companion object {
-        private val MIGRATION_7_8 = object : Migration(7, 8) {
+        const val DATABASE_NAME = "v2ray_xray_vpn.db"
+
+        /** The oldest schema version that can still be upgraded without losing data. */
+        internal const val OLDEST_MIGRATABLE_VERSION = 7
+
+        internal val MIGRATION_7_8 = object : Migration(7, 8) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE vpn_subscriptions ADD COLUMN title TEXT NOT NULL DEFAULT ''")
                 db.execSQL("ALTER TABLE vpn_subscriptions ADD COLUMN uploadBytes INTEGER NOT NULL DEFAULT 0")
@@ -481,22 +517,73 @@ abstract class VpnDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Version 9 removed `updateIntervalHours` from subscriptions. SQLite only gained
+         * `DROP COLUMN` in 3.35 (Android 14), so the table is rebuilt instead. The CREATE statement
+         * is the one Room generates for version 9 (app/schemas/.../9.json); the migration test
+         * compares the result with a freshly created database.
+         */
+        internal val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `vpn_subscriptions_new` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`url` TEXT NOT NULL, " +
+                        "`name` TEXT NOT NULL, " +
+                        "`autoUpdate` INTEGER NOT NULL, " +
+                        "`replaceExisting` INTEGER NOT NULL, " +
+                        "`lastFetchedAt` INTEGER NOT NULL, " +
+                        "`serverCount` INTEGER NOT NULL, " +
+                        "`isEnabled` INTEGER NOT NULL, " +
+                        "`successPulls` INTEGER NOT NULL, " +
+                        "`failedPulls` INTEGER NOT NULL, " +
+                        "`title` TEXT NOT NULL DEFAULT '', " +
+                        "`uploadBytes` INTEGER NOT NULL DEFAULT 0, " +
+                        "`downloadBytes` INTEGER NOT NULL DEFAULT 0, " +
+                        "`totalBytes` INTEGER NOT NULL DEFAULT 0, " +
+                        "`expireAt` INTEGER NOT NULL DEFAULT 0)"
+                )
+                db.execSQL(
+                    "INSERT INTO `vpn_subscriptions_new` (" +
+                        "`id`, `url`, `name`, `autoUpdate`, `replaceExisting`, `lastFetchedAt`, `serverCount`, " +
+                        "`isEnabled`, `successPulls`, `failedPulls`, `title`, `uploadBytes`, `downloadBytes`, " +
+                        "`totalBytes`, `expireAt`) " +
+                        "SELECT `id`, `url`, `name`, `autoUpdate`, `replaceExisting`, `lastFetchedAt`, `serverCount`, " +
+                        "`isEnabled`, `successPulls`, `failedPulls`, `title`, `uploadBytes`, `downloadBytes`, " +
+                        "`totalBytes`, `expireAt` FROM `vpn_subscriptions`"
+                )
+                db.execSQL("DROP TABLE `vpn_subscriptions`")
+                db.execSQL("ALTER TABLE `vpn_subscriptions_new` RENAME TO `vpn_subscriptions`")
+            }
+        }
+
+        /**
+         * Every schema change needs an entry here. There is deliberately no blanket destructive
+         * fallback: a missing migration must fail loudly in development and in the migration tests,
+         * never silently delete a user's servers and subscriptions on update.
+         */
+        internal val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_7_8, MIGRATION_8_9)
+
         @Volatile
         private var INSTANCE: VpnDatabase? = null
 
         fun getInstance(context: Context): VpnDatabase {
             return INSTANCE ?: synchronized(this) {
-                val instance = Room.databaseBuilder(
-                    context.applicationContext,
-                    VpnDatabase::class.java,
-                    "v2ray_xray_vpn.db"
-                )
-                    .addMigrations(MIGRATION_7_8)
-                    .fallbackToDestructiveMigration(dropAllTables = true)
-                    .build()
-                INSTANCE = instance
-                instance
+                INSTANCE ?: build(context.applicationContext, DATABASE_NAME).also { INSTANCE = it }
             }
+        }
+
+        internal fun build(context: Context, name: String): VpnDatabase {
+            // Versions below 7 only existed in pre-release development builds and have no upgrade
+            // path; starting fresh is the only option for them.
+            val unsupportedVersions = (1 until OLDEST_MIGRATABLE_VERSION).toList().toIntArray()
+            return Room.databaseBuilder(context, VpnDatabase::class.java, name)
+                .addMigrations(*ALL_MIGRATIONS)
+                .fallbackToDestructiveMigrationFrom(dropAllTables = true, *unsupportedVersions)
+                // Only reachable by installing an older build over newer data (e.g. `adb install -d`).
+                // Resetting is better than a build that can never open its database again.
+                .fallbackToDestructiveMigrationOnDowngrade(dropAllTables = true)
+                .build()
         }
     }
 }

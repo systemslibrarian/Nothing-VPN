@@ -1,0 +1,75 @@
+# Changelog
+
+Notable changes, newest first. Versions follow the release tags.
+
+## Unreleased
+
+### Added
+
+- **Privacy Center** (Settings › Privacy Center). Every protection on one page: kill switch,
+  always-on, full tunnel, local network, IPv6, DNS, tunnel encryption, certificate checks, exit
+  address, online lookups, history, plain-HTTP subscriptions, local proxy port, traffic log and
+  tracking. Each line is labelled with where its answer comes from (Android, settings, server
+  configuration, how the app is built, or a test) and says *Passed* or *Failed* only when a test
+  produced that result.
+- **Security modes**, worked out from your settings: Maximum privacy, Everyday protection and
+  Advanced. *Switch to maximum privacy* lists what it will change before changing it. A mode
+  describes your settings only: when the selected server does not encrypt the tunnel, the mode says
+  so next to its name, in Privacy Center and in Settings.
+- **Server protection** page: how the selected server's link is encrypted, from its actual
+  configuration. Checked against the source of the bundled Xray core. Post-quantum protection is
+  never claimed.
+- **Check exit address**: a test you start by hand that compares the address sites see through a
+  server with your phone's own, IPv4 with IPv4 and IPv6 with IPv6. Results expire when the server,
+  its configuration or the network changes, and after 15 minutes.
+- A **NOT ENCRYPTED** label in the server list and a warning when connecting, for servers whose
+  link does not encrypt the tunnel. Servers the bundled core cannot run are labelled
+  **WILL NOT CONNECT**.
+- **Online lookups** switch: turns off every request to the address and location services and the
+  speed baseline.
+- **Third-party notices** page in the app, available offline.
+- Certificate pinning from share links (`pcs`, `vcn`), and `wg://` and `socks5h://` links.
+- `PRIVACY.md`, `SECURITY.md`, `CONTRIBUTING.md`, `THIRD_PARTY_NOTICES.md` and a per-release
+  device checklist.
+
+### Changed
+
+- **Connection history is off unless you turn it on.** If you already have history from an earlier
+  version it stays on until you switch it off. Switching it off erases it.
+- **Subscription links must use HTTPS** unless you allow plain HTTP in Privacy Center. A redirect
+  from HTTPS to HTTP is refused.
+- **Automatic choices never trade away encryption.** Failover and *Fastest server* do not pick an
+  unencrypted server while you have an encrypted one.
+- **The home screen no longer says "You are protected" for an unencrypted server.** It says
+  "Not encrypted" in amber, with a line explaining that your network can still read your traffic.
+- Server links and subscription links copied from the app are marked sensitive, so Android does
+  not preview them.
+- App data is excluded from Android cloud backup and from device-to-device transfer. Use the
+  app's export to move servers to a new phone.
+- The Settings pages open at the top and return to where you were.
+
+### Security
+
+- A link or file that asks to skip certificate checks (`allowInsecure`) is imported with the check
+  left on. With the bundled core such servers previously failed to connect at all.
+- Every configuration is rewritten before it reaches the core: declared inbounds are replaced by
+  the app's own, management, statistics and reverse-proxy sections are removed, and TLS key logging
+  is removed. A configuration that cannot be made safe is refused.
+- In VPN mode the core no longer opens a local SOCKS port while connected.
+- The core's access log is off in every build, and the core's log is off completely in release
+  builds. Previously it was written to Android's system log.
+- The per-session key used for UDP is random. It was derived from a device identifier.
+- Root mode is compiled out unless the build opts in with `-ProotMode=true`.
+- The Xray core and the map data are downloaded at pinned versions and checked against SHA-256
+  values. Only the verified core is taken from `app/libs`.
+- Releases: GitHub Actions are pinned to commit hashes, the workflow token is read-only, the
+  signing key is visible only to the release build, a debug-signed build is never published, and
+  each file gets a build provenance attestation.
+
+### Fixed
+
+- Updating no longer risks losing saved servers: database upgrades from versions 7 and 8 are
+  migrated, and the schema is exported and tested.
+- Crashes on Android 7 from APIs that need a newer version.
+- The in-app licences link opened a page that does not exist.
+- The *Add manually* hint listed a link type the app does not support.

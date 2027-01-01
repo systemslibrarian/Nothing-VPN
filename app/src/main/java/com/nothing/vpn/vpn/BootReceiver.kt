@@ -32,6 +32,10 @@ class BootReceiver : BroadcastReceiver() {
                 }
                 val fetcher = V2RayParserAndFetcher()
                 val json = fetcher.applyRuntimeSettingsToXrayJson(fetcher.resolveConfigJson(server), settings)
+                if (json == null) {
+                    XrayVpnService.appendLog("Boot auto-connect skipped: the selected server's configuration is not valid")
+                    return@launch
+                }
                 XrayVpnService.appendLog("Auto-connecting after boot -> ${server.countryName}")
                 val start = XrayVpnService.connectIntent(app, server, settings, json)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) app.startForegroundService(start)

@@ -109,6 +109,7 @@ fun NothingVpnApp(
     val selectedCategory by vpnViewModel.selectedCategory.collectAsStateWithLifecycle()
     val selectedServer by vpnViewModel.selectedServer.collectAsStateWithLifecycle()
     val telemetry by vpnViewModel.telemetry.collectAsStateWithLifecycle()
+    val exitCheck by vpnViewModel.exitCheck.collectAsStateWithLifecycle()
     val settings by vpnViewModel.settings.collectAsStateWithLifecycle()
     val fetchingStatus by vpnViewModel.fetchingStatusMessage.collectAsStateWithLifecycle()
     val fetchingProgress by vpnViewModel.fetchingProgress.collectAsStateWithLifecycle()
@@ -250,15 +251,13 @@ fun NothingVpnApp(
         if (payload.isBlank()) {
             vpnViewModel.showMessage("No saved servers to export")
         } else {
-            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-            cm?.setPrimaryClip(android.content.ClipData.newPlainText("Nothing VPN Servers", payload))
+            com.nothing.vpn.ui.copySecret(context, "Nothing VPN Servers", payload)
             vpnViewModel.showMessage("Copied ${servers.size} server(s)")
         }
     }
 
     val copySubscriptionLink: (String) -> Unit = { url ->
-        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-        cm?.setPrimaryClip(android.content.ClipData.newPlainText("Subscription link", url))
+        com.nothing.vpn.ui.copySecret(context, "Subscription link", url)
         vpnViewModel.showMessage("Copied subscription link")
     }
 
@@ -457,6 +456,10 @@ fun NothingVpnApp(
                                     xrayLogs = xrayLogs,
                                     serverCount = allServers.size,
                                     bottomContentPadding = innerPadding.calculateBottomPadding(),
+                                    selectedServer = selectedServer,
+                                    exitCheck = exitCheck,
+                                    resolveServerConfig = vpnViewModel::resolveServerConfig,
+                                    onRunExitCheck = vpnViewModel::runExitCheck,
                                     onUpdateSettings = vpnViewModel::updateSettings,
                                     onClearXrayLogs = vpnViewModel::clearXrayLogs,
                                     onShowMessage = vpnViewModel::showMessage,
@@ -486,8 +489,7 @@ fun NothingVpnApp(
                             server = server,
                             onCopyPayload = { payload ->
                                 if (payload.isNotBlank()) {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                                    cm?.setPrimaryClip(android.content.ClipData.newPlainText("Nothing VPN Server", payload))
+                                    com.nothing.vpn.ui.copySecret(context, "Nothing VPN Server", payload)
                                     vpnViewModel.showMessage("Copied ${server.countryName} config")
                                     vpnViewModel.closeQrShare()
                                 }

@@ -3,7 +3,6 @@ package com.nothing.vpn.data
 internal object AppLinks {
     const val REPO_DISPLAY = "github.com/SyedTahseen/Nothing-VPN"
     const val REPO_URL = "https://github.com/SyedTahseen/Nothing-VPN"
-    const val LICENSE_URL = "$REPO_URL/blob/HEAD/LICENSE"
 }
 
 internal object ProbeUrls {

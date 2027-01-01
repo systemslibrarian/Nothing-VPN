@@ -44,6 +44,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.nothing.vpn.BuildConfig
 import com.nothing.vpn.data.AppSettingsState
 import com.nothing.vpn.ui.components.NothingSwitch
 import com.nothing.vpn.ui.theme.NothingInk
@@ -63,11 +64,10 @@ import kotlinx.coroutines.withContext
 internal val LatencyTestIcon = NothingIcons.Speed
 internal val AdvancedSettingsIcon = NothingIcons.Tune
 
-private const val ROUTING_BYPASS_LAN = "Bypass LAN"
-private const val ROUTING_GLOBAL = "Global"
+private const val ROUTING_BYPASS_LAN = AppSettingsState.ROUTING_BYPASS_LAN
+private const val ROUTING_GLOBAL = AppSettingsState.ROUTING_GLOBAL
 
-internal fun lanConnectionsOn(settings: AppSettingsState) =
-    settings.routingMode.contains(ROUTING_BYPASS_LAN, ignoreCase = true)
+internal fun lanConnectionsOn(settings: AppSettingsState) = settings.bypassesLan
 
 @Composable
 internal fun LatencyTestPage(
@@ -141,12 +141,13 @@ internal fun AdvancedSettingsPage(
             "On some phones you must also allow auto-start and unrestricted battery use for this app.",
         testTag = "switch_auto_connect_boot"
     ) { on -> onUpdateSettings { it.copy(autoConnectBoot = on) } }
-    AdvancedToggleItem(
+    // Root mode is compiled out of standard builds (see the rootMode flag in app/build.gradle.kts).
+    if (BuildConfig.ROOT_MODE) AdvancedToggleItem(
         title = "Root mode",
         checked = settings.rootMode,
         description = "Needs a rooted device. Sends all traffic through the VPN using root instead of Android's " +
             "VPN service, so there is no VPN permission prompt or key icon. Per-app split tunneling is not " +
-            "available in this mode.",
+            "available in this mode, and Android's \"Block connections without VPN\" cannot protect you.",
         testTag = "switch_root_mode"
     ) { on ->
         if (!on) {
