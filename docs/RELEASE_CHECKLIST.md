@@ -47,7 +47,22 @@ packet capture (or the router's own) is needed for the lines marked **capture**.
 - [ ] Restart with Always-on VPN: the VPN is up before apps can connect. (It reads its saved
       configuration with nobody present, so this also checks that the key is available after a
       restart.)
-- [ ] Restart with auto-connect on and Always-on off: reconnects after unlock.
+- [ ] Restart with Always-on VPN and aeroplane mode on: the notification says *Waiting for a
+      network* and the app shows *Connecting* with the reason under it. Turn aeroplane mode off:
+      it connects by itself within a few seconds.
+- [ ] Restart with Always-on VPN while the server is stopped: the notification says *No answer
+      from the server yet. Trying again.* and other apps have no connectivity. Start the server:
+      it connects by itself within about a minute.
+- [ ] While it waits: the slider in the app, *Disconnect* in the notification, the tile and the
+      widget each cancel it, and the VPN is then off.
+- [ ] Restart with auto-connect on and Always-on off: reconnects after unlock, and waits in the
+      same way when there is no network yet.
+- [ ] Connect from the app with the server stopped: one check, then an error. It does not keep
+      trying.
+- [ ] With Always-on VPN on, crash the app (`adb shell am crash com.nothingvpn.app`): note
+      whether the VPN comes back by itself. On an Android 16 emulator it does not, which is an
+      open item in the README's next steps. With *Block connections without VPN* on, other apps
+      must have no connectivity until it is back.
 
 ## Servers and imports
 

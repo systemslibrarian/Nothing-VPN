@@ -4,5 +4,7 @@
     <string name="widget_toggle">Toggle VPN</string>
     <string name="widget_title_on">VPN ON</string>
     <string name="widget_title_off">VPN OFF</string>
+    <string name="widget_title_connecting">CONNECTING</string>
+    <string name="tile_connecting">Connecting…</string>
     <string name="widget_sub_choose_server">Choose a server</string>
 </resources>

@@ -203,6 +203,8 @@ fun ConnectedHomeScreen(
     // does not encrypt it, the screen says so instead.
     val liveUnencrypted by XrayVpnService.tunnelUnencrypted.collectAsState()
     val notEncrypted = homePhase == 2 && liveUnencrypted
+    // A start by Android (Always-on VPN, or after a restart) that has not connected yet.
+    val startupWait by XrayVpnService.startupWait.collectAsState()
     val pinTone = when {
         notEncrypted -> NothingWarning
         homePhase == 2 -> NothingSuccess
@@ -255,6 +257,7 @@ fun ConnectedHomeScreen(
                 HomeContent(
                     phase = phase,
                     notEncrypted = notEncrypted && phase == 2,
+                    waitingFor = startupWait?.explanation.takeIf { phase == 1 },
                     selectedServer = selectedServer,
                     telemetry = telemetry,
                     tunModeEnabled = tunModeEnabled,
@@ -275,6 +278,7 @@ fun ConnectedHomeScreen(
 private fun HomeContent(
     phase: Int,
     notEncrypted: Boolean,
+    waitingFor: String?,
     selectedServer: ServerEntity?,
     telemetry: ConnectionTelemetryState,
     tunModeEnabled: Boolean,
@@ -371,6 +375,15 @@ private fun HomeContent(
                     style = NothingText.Small,
                     color = NothingWarning,
                     modifier = Modifier.testTag("home_not_encrypted_note")
+                )
+            }
+            if (waitingFor != null) {
+                Spacer(modifier = Modifier.height(NothingSpace.Sm))
+                Text(
+                    text = waitingFor,
+                    style = NothingText.Small,
+                    color = pc.muted,
+                    modifier = Modifier.testTag("home_waiting_note")
                 )
             }
 

@@ -23,7 +23,8 @@ internal class FakeKeystore : KeyWrapper {
     /** The keystore cannot make or use keys at all, as on a phone where it is broken. */
     var broken = false
 
-    /** How many of the next unwraps fail the way a busy keystore does. */
+    /** How many of the next unwraps fail the way a busy keystore does. A test may watch it from another thread. */
+    @Volatile
     var failuresLeft = 0
 
     var wraps = 0
@@ -50,6 +51,8 @@ internal class FakeKeystore : KeyWrapper {
             throw ProviderException("Keystore operation failed")
         }
         unwraps++
+        // As the real wrapper does: too short to hold a nonce, a key and a tag.
+        if (wrapped.size <= 12 + 16) throw KeyLostException("the stored key is damaged")
         val wrappingKey = key ?: throw KeyLostException("the keystore no longer holds the key")
         try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")

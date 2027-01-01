@@ -200,6 +200,29 @@ class StorageCipher internal constructor(
         return _state.value ?: StorageState.KEYSTORE_UNAVAILABLE
     }
 
+    /**
+     * True while the key exists but the keystore is not handing it over, which can pass: the
+     * keystore can be busy or not ready, for example just after the phone starts. False when the
+     * key is in hand, when there is none, and when Android said it is gone for good.
+     */
+    fun keyMayReturn(): Boolean {
+        if (currentKey() != null) return false
+        synchronized(lock) {
+            return key == null && loaded && !lostForGood && _state.value == StorageState.KEY_UNREADABLE
+        }
+    }
+
+    /**
+     * Asks the keystore for the key again now, instead of after the usual pause. For a caller that
+     * cannot go on without it, such as a VPN that Android started by itself.
+     */
+    fun retryNow(): StorageState {
+        synchronized(lock) {
+            if (key == null && !lostForGood) retryAt = 0L
+        }
+        return state()
+    }
+
     /** Where Android keeps the wrapping key. Only meaningful while [state] is [StorageState.ENCRYPTED]. */
     fun keyProtection(): KeyProtection {
         if (currentKey() == null) return KeyProtection.UNKNOWN
@@ -220,7 +243,15 @@ class StorageCipher internal constructor(
 
     private fun load() {
         loaded = true
-        val wrapped = readKeyFile()
+        val wrapped = try {
+            readKeyFile()
+        } catch (_: IOException) {
+            // The file is there and cannot be read right now. Nothing says the key is gone, so it
+            // is asked for again later, and no new key is made over it.
+            retryAt = clock() + RETRY_AFTER_MILLIS
+            _state.value = StorageState.KEY_UNREADABLE
+            return
+        }
         if (wrapped == null) {
             createKey()
             return
@@ -263,13 +294,15 @@ class StorageCipher internal constructor(
         _state.value = StorageState.ENCRYPTED
     }
 
+    /**
+     * The wrapped storage key: null when no key has been stored yet, empty when the file holds
+     * something that is not a key (it was damaged, and the key in it is gone).
+     *
+     * @throws IOException when the file is there and cannot be read, which says nothing about the key
+     */
     private fun readKeyFile(): ByteArray? {
-        val bytes = try {
-            if (keyFile.exists()) keyFile.readBytes() else return null
-        } catch (_: IOException) {
-            // Cannot tell whether a key exists. Treat it as one that cannot be read.
-            return ByteArray(0)
-        }
+        if (!keyFile.exists()) return null
+        val bytes = keyFile.readBytes()
         if (bytes.size <= KEY_FILE_MAGIC.size || !bytes.startsWith(KEY_FILE_MAGIC)) return ByteArray(0)
         return bytes.copyOfRange(KEY_FILE_MAGIC.size, bytes.size)
     }

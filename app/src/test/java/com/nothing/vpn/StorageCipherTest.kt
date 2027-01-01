@@ -223,6 +223,53 @@ class StorageCipherTest {
     }
 
     @Test
+    fun `a caller that cannot wait a minute can ask the keystore again at once`() {
+        val stored = cipher().seal(Purpose.TUNNEL_CONFIG, secret)
+
+        val working = cipher()
+        assertEquals(secret, working.open(Purpose.TUNNEL_CONFIG, stored))
+        assertFalse("the key is in hand", working.keyMayReturn())
+
+        keystore.failuresLeft = 100
+        val cipher = cipher()
+        assertNull(cipher.open(Purpose.TUNNEL_CONFIG, stored))
+        assertTrue("the key exists, the keystore is only not handing it over", cipher.keyMayReturn())
+
+        // Asking again while it is still busy changes nothing, and is allowed.
+        val before = keystore.failuresLeft
+        assertEquals(StorageState.KEY_UNREADABLE, cipher.retryNow())
+        assertTrue("the keystore was really asked", keystore.failuresLeft < before)
+        assertTrue(cipher.keyMayReturn())
+
+        // Once it works, asking again brings everything back without the minute's pause.
+        keystore.failuresLeft = 0
+        assertEquals(StorageState.ENCRYPTED, cipher.retryNow())
+        assertFalse(cipher.keyMayReturn())
+        assertEquals(secret, cipher.open(Purpose.TUNNEL_CONFIG, stored))
+    }
+
+    @Test
+    fun `a key that is gone for good is not said to be on its way back`() {
+        val stored = cipher().seal(Purpose.TUNNEL_CONFIG, secret)
+
+        // Android says the key no longer exists.
+        keystore.key = null
+        val lost = cipher()
+        assertNull(lost.open(Purpose.TUNNEL_CONFIG, stored))
+        assertFalse(lost.keyMayReturn())
+        val unwraps = keystore.unwraps
+        assertEquals(StorageState.KEY_UNREADABLE, lost.retryNow())
+        assertEquals("a lost key is not asked for again", unwraps, keystore.unwraps)
+        assertFalse(lost.keyMayReturn())
+
+        // No keystore at all, and no key was ever made: there is nothing to wait for either.
+        keyFile.delete()
+        val none = cipher(FakeKeystore().apply { broken = true })
+        assertEquals(StorageState.KEYSTORE_UNAVAILABLE, none.state())
+        assertFalse(none.keyMayReturn())
+    }
+
+    @Test
     fun `a lost key is not asked for again, and starting over makes a new one`() {
         val old = cipher().seal(Purpose.LINK, secret)
         keystore.key = null // the keystore no longer has it
@@ -251,6 +298,40 @@ class StorageCipherTest {
         assertNull(cipher.open(Purpose.LINK, stored))
         assertArrayEquals(byteArrayOf(1, 2, 3), keyFile.readBytes())
         assertEquals("no new key behind the user's back", 1, keystore.wraps)
+        assertFalse("the key that was in the file is gone, so there is nothing to wait for", cipher.keyMayReturn())
+    }
+
+    @Test
+    fun `a key file that cannot be read right now is asked for again and not given up`() {
+        val stored = cipher().seal(Purpose.TUNNEL_CONFIG, secret)
+        val aside = File(keyFile.parentFile, "cipher-test.key.aside")
+        assertTrue(keyFile.renameTo(aside))
+        try {
+            // Something is at the key's place and reading it fails, as a storage error would.
+            assertTrue(keyFile.mkdir())
+            val cipher = cipher()
+            assertEquals(StorageState.KEY_UNREADABLE, cipher.state())
+            assertNull(cipher.open(Purpose.TUNNEL_CONFIG, stored))
+            assertTrue("nothing says the key is gone", cipher.keyMayReturn())
+            assertEquals("the keystore was not asked to open nothing", 1, keystore.unwraps)
+            assertEquals("no new key behind the user's back", 1, keystore.wraps)
+            assertEquals("a value written meanwhile is not lost", secret, cipher.open(Purpose.LINK, cipher.seal(Purpose.LINK, secret)))
+
+            // It stays that way while reading keeps failing, and the next try waits a minute.
+            assertEquals(StorageState.KEY_UNREADABLE, cipher.retryNow())
+            assertTrue(cipher.keyMayReturn())
+
+            // Once the file can be read again, everything is back.
+            assertTrue(keyFile.delete())
+            assertTrue(aside.renameTo(keyFile))
+            assertNull("not before the minute is over", cipher.open(Purpose.TUNNEL_CONFIG, stored))
+            assertEquals(StorageState.ENCRYPTED, cipher.retryNow())
+            assertFalse(cipher.keyMayReturn())
+            assertEquals(secret, cipher.open(Purpose.TUNNEL_CONFIG, stored))
+        } finally {
+            if (keyFile.isDirectory) keyFile.delete()
+            aside.delete()
+        }
     }
 
     // ------------------------------------------------------------ no keystore

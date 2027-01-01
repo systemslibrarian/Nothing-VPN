@@ -406,6 +406,18 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+        viewModelScope.launch {
+            // A start nobody asked for from the app (Always-on VPN, boot) that is still waiting
+            // to connect shows as connecting. The slider then cancels it, instead of starting a
+            // second connection beside a tunnel that is already up and waiting.
+            XrayVpnService.startupWait.collect { wait ->
+                if (wait != null) {
+                    _telemetry.update { it.copy(isConnecting = true, connectingStage = 3) }
+                } else if (!XrayVpnService.isServiceRunning.value && XrayVpnService.connectStage.value == 0) {
+                    _telemetry.update { it.copy(isConnecting = false) }
+                }
+            }
+        }
     }
 
     suspend fun loadServerIpDetails(ip: String): com.nothing.vpn.vpn.ServerIpDetails? =

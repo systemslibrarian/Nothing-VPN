@@ -50,6 +50,16 @@ Notable changes, newest first. Versions follow the release tags.
   switch them off.
 - **Connection history is off unless you turn it on.** If you already have history from an earlier
   version it stays on until you switch it off. Switching it off erases it.
+- **A VPN that starts by itself keeps trying instead of giving up.** When Android's Always-on VPN
+  or *Auto-connect on boot* starts the VPN and the phone has no network yet, or the server does not
+  answer, the VPN used to stop after one failed check and stay off until you opened the app. It now
+  waits: for a network, then for the server, which it checks again after 2, 4, 8, 15 and 30 seconds
+  and then once a minute. The notification, the home screen, the tile and the widget say what it is
+  waiting for, and each of them can cancel it. The tunnel is up while it waits for a network or for
+  the server, so apps that use the VPN have no connection until the server answers, where before
+  they went online without it. If Android's keystore is not ready to open the saved connection,
+  which can happen right after a restart, the VPN waits for it for up to five minutes. A connection
+  you start yourself is unchanged: one check, and a message if it fails.
 - **Subscription links must use HTTPS** unless you allow plain HTTP in Privacy Center. A redirect
   from HTTPS to HTTP is refused in every case, including when plain HTTP is allowed.
 - **Automatic choices never trade away encryption.** Failover and *Fastest server* do not pick an

@@ -1,10 +1,12 @@
 package com.nothing.vpn
 
 import android.content.Context
+import android.content.Intent
 import androidx.test.core.app.ApplicationProvider
 import com.nothing.vpn.data.ActiveTunnelSnapshot
 import com.nothing.vpn.data.AppSettingsState
 import com.nothing.vpn.data.KeyProtection
+import com.nothing.vpn.data.SavedTunnel
 import com.nothing.vpn.data.ServerEntity
 import com.nothing.vpn.data.StorageCipher
 import com.nothing.vpn.data.StorageState
@@ -12,8 +14,11 @@ import com.nothing.vpn.data.SubscriptionCache
 import com.nothing.vpn.data.SubscriptionEntity
 import com.nothing.vpn.data.VpnDatabase
 import com.nothing.vpn.data.VpnPreferencesStore
+import com.nothing.vpn.vpn.StartupWait
 import com.nothing.vpn.vpn.V2RayParserAndFetcher
+import com.nothing.vpn.vpn.XrayVpnService
 import java.io.File
+import java.time.Duration
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -27,8 +32,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowSystemClock
 
 /**
  * Saved servers, subscriptions, the running tunnel's configuration and downloaded server lists:
@@ -482,6 +490,167 @@ class SealedStorageTest {
         settings.dropUnreadable()
         assertFalse(settingsFile().contains("snap_xray_json"))
         assertFalse(settingsFile().contains("snap_host"))
+    }
+
+    @Test
+    fun `a saved connection that is locked for the moment is told apart from one that is gone`() {
+        start()
+        assertEquals("nothing has connected yet", SavedTunnel.None, VpnPreferencesStore(context).savedTunnel())
+
+        VpnPreferencesStore(context).saveActiveTunnelSnapshot(snapshot)
+        assertEquals(SavedTunnel.Ready(snapshot), VpnPreferencesStore(context).savedTunnel())
+
+        // The phone starts again and the keystore is busy.
+        keystore.failuresLeft = 1_000
+        start()
+        val settings = VpnPreferencesStore(context)
+        assertEquals(
+            "the server's name is not encrypted, so the wait can be shown with it",
+            SavedTunnel.Locked("Netherlands"),
+            settings.savedTunnel()
+        )
+        assertEquals("asking again does not help while it is busy", SavedTunnel.Locked("Netherlands"), settings.savedTunnel(askAgain = true))
+
+        // The keystore is back. Without being asked again it is left alone for a minute...
+        keystore.failuresLeft = 0
+        assertEquals(SavedTunnel.Locked("Netherlands"), settings.savedTunnel())
+        // ...but a VPN that Android started cannot wait that long, and asks at once.
+        assertEquals(SavedTunnel.Ready(snapshot), settings.savedTunnel(askAgain = true))
+
+        // The key is gone for good: waiting would never end.
+        keystore.key = null
+        start()
+        assertEquals(SavedTunnel.Unreadable, VpnPreferencesStore(context).savedTunnel())
+        assertEquals(SavedTunnel.Unreadable, VpnPreferencesStore(context).savedTunnel(askAgain = true))
+        assertTrue("looking does not delete it", settingsFile().contains("snap_xray_json"))
+    }
+
+    /** A start by Android itself: no action, nothing but the service's name. */
+    private fun startedByAndroid() = Intent(context, XrayVpnService::class.java)
+
+    private fun disconnect() = Intent(context, XrayVpnService::class.java).setAction(XrayVpnService.ACTION_DISCONNECT)
+
+    /**
+     * Waits until [condition] holds. The service measures its pauses on Android's clock, which
+     * stands still in these tests unless it is moved, so it is moved along with the real one.
+     */
+    private fun waitUntil(what: String, condition: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + 15_000
+        while (!condition()) {
+            assertTrue("timed out waiting until $what", System.currentTimeMillis() < deadline)
+            Thread.sleep(20)
+            ShadowSystemClock.advanceBy(Duration.ofMillis(20))
+        }
+    }
+
+    @Test
+    fun `a VPN that Android starts while the keystore is busy waits for it instead of giving up`() {
+        start()
+        VpnPreferencesStore(context).saveActiveTunnelSnapshot(snapshot.copy(tunMode = false))
+        XrayVpnService.clearLastError()
+        XrayVpnService.clearLogs()
+
+        // The phone has just started: Android starts the VPN, and the keystore is not ready.
+        keystore.failuresLeft = 1_000
+        start()
+        val service = Robolectric.buildService(XrayVpnService::class.java, startedByAndroid()).create()
+        try {
+            service.startCommand(0, 1)
+
+            assertNull("no error, and so no stopped VPN", XrayVpnService.lastError.value)
+            assertEquals(StartupWait.KEYSTORE, XrayVpnService.startupWait.value)
+            assertTrue("it shows as connecting", XrayVpnService.connectStage.value > 0)
+
+            // It asks again by itself. Each time the keystore is asked it is tried three times, so
+            // six refusals are the look at the start and the first one after it.
+            waitUntil("the keystore was asked again") { 1_000 - keystore.failuresLeft >= 6 }
+
+            // The keystore comes round. The service notices at its next try and goes on to connect.
+            keystore.failuresLeft = 0
+            waitUntil("the service has the saved connection") {
+                XrayVpnService.logs.value.any { it.contains("Android's keystore is ready") }
+            }
+            waitUntil("it has stopped waiting for the keystore") { XrayVpnService.startupWait.value != StartupWait.KEYSTORE }
+        } finally {
+            service.get().onStartCommand(disconnect(), 0, 2)
+            service.destroy()
+            XrayVpnService.clearLastError()
+        }
+    }
+
+    @Test
+    fun `waiting for the keystore can be cancelled`() {
+        start()
+        VpnPreferencesStore(context).saveActiveTunnelSnapshot(snapshot.copy(tunMode = false))
+        XrayVpnService.clearLastError()
+
+        keystore.failuresLeft = 1_000_000
+        start()
+        val service = Robolectric.buildService(XrayVpnService::class.java, startedByAndroid()).create()
+        try {
+            service.startCommand(0, 1)
+            assertEquals(StartupWait.KEYSTORE, XrayVpnService.startupWait.value)
+
+            // Each time the keystore is asked it is tried three times. The third time it is asked,
+            // two seconds in, is followed by a pause of four seconds.
+            waitUntil("the keystore was asked a third time") { 1_000_000 - keystore.failuresLeft >= 9 }
+            val cancelledAt = System.nanoTime()
+            service.get().onStartCommand(disconnect(), 0, 2)
+
+            assertNull(XrayVpnService.startupWait.value)
+            assertEquals(0, XrayVpnService.connectStage.value)
+            assertNull("cancelling is not an error", XrayVpnService.lastError.value)
+
+            // The waiting start is told, instead of sleeping its pause out before the service stops.
+            waitUntil("the service has stopped") { shadowOf(service.get()).isStoppedBySelf }
+            val took = (System.nanoTime() - cancelledAt) / 1_000_000
+            assertTrue("stopping took $took ms: the pause was slept out", took < 2_000)
+        } finally {
+            service.destroy()
+            XrayVpnService.clearLastError()
+        }
+    }
+
+    @Test
+    fun `a VPN that Android starts says so when the saved connection is gone for good`() {
+        start()
+        VpnPreferencesStore(context).saveActiveTunnelSnapshot(snapshot)
+        XrayVpnService.clearLastError()
+
+        keystore.key = null
+        start()
+        val service = Robolectric.buildService(
+            XrayVpnService::class.java,
+            startedByAndroid().putExtra(XrayVpnService.EXTRA_TUN_MODE, false)
+        ).create()
+        try {
+            service.startCommand(0, 1)
+            assertEquals(
+                "The saved connection could not be opened. Open the app and connect again.",
+                XrayVpnService.lastError.value
+            )
+            assertNull("there is nothing to wait for", XrayVpnService.startupWait.value)
+        } finally {
+            service.destroy()
+            XrayVpnService.clearLastError()
+        }
+    }
+
+    @Test
+    fun `a connection saved by a version without encryption is ready whatever the keystore does`() {
+        settingsFile().edit()
+            .putString("snap_host", snapshot.host)
+            .putString("snap_country", snapshot.country)
+            .putInt("snap_port", snapshot.port)
+            .putString("snap_protocol", snapshot.protocol)
+            .putString("snap_xray_json", snapshot.xrayJson)
+            .commit()
+        keystore.broken = true
+        start()
+
+        val saved = VpnPreferencesStore(context).savedTunnel()
+        assertTrue(saved is SavedTunnel.Ready)
+        assertEquals(snapshot.xrayJson, (saved as SavedTunnel.Ready).snapshot.xrayJson)
     }
 
     @Test

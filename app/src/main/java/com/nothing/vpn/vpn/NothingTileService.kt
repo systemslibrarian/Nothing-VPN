@@ -28,8 +28,14 @@ class NothingTileService : TileService() {
         syncTile(XrayVpnService.isServiceRunning.value)
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         collectorJob = scope?.launch {
-            XrayVpnService.isServiceRunning.collect { running ->
-                syncTile(running)
+            launch {
+                XrayVpnService.isServiceRunning.collect { running ->
+                    syncTile(running)
+                }
+            }
+            // A start by Android that is still waiting to connect shows as on its way.
+            XrayVpnService.startupWait.collect {
+                syncTile(XrayVpnService.isServiceRunning.value)
             }
         }
     }
@@ -45,9 +51,10 @@ class NothingTileService : TileService() {
     override fun onClick() {
         super.onClick()
         val isRunning = XrayVpnService.isServiceRunning.value
-        if (isRunning) {
+        // While the VPN is still waiting to connect, a tap cancels that, as it would end a connection.
+        if (isRunning || TunnelControl.isWaiting()) {
             TunnelControl.disconnect(this)
-            syncTile(false)
+            syncTile(false, waiting = null)
             return
         }
 
@@ -76,17 +83,24 @@ class NothingTileService : TileService() {
         syncTile(true)
     }
 
-    private fun syncTile(isRunning: Boolean) {
+    private fun syncTile(isRunning: Boolean, waiting: StartupWait? = XrayVpnService.startupWait.value) {
         val tile = qsTile ?: return
-        val snapshot = VpnPreferencesStore(applicationContext).loadActiveTunnelSnapshot()
         tile.icon = Icon.createWithResource(applicationContext, R.drawable.ic_vpn_shield)
+        var subtitle: CharSequence? = null
         if (isRunning) {
+            val snapshot = VpnPreferencesStore(applicationContext).loadActiveTunnelSnapshot()
             tile.state = Tile.STATE_ACTIVE
             tile.label = snapshot?.country?.takeIf { it.isNotBlank() } ?: getString(R.string.app_name)
+        } else if (waiting != null) {
+            // Switched on, but not connected yet: the label says so.
+            tile.state = Tile.STATE_ACTIVE
+            tile.label = getString(R.string.tile_connecting)
+            subtitle = waiting.notice
         } else {
             tile.state = Tile.STATE_INACTIVE
             tile.label = getString(R.string.app_name)
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) tile.subtitle = subtitle
         tile.updateTile()
     }
 
