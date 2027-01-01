@@ -48,7 +48,9 @@ enum class PrivacyAction(val label: String) {
     /** Deletes saved servers that can no longer be opened. Asks first: it cannot be undone. */
     REMOVE_UNREADABLE("Remove unreadable"),
     /** The same, when there is nothing to delete and only the key has to be made again. */
-    RESET_STORAGE_KEY("Make a new key")
+    RESET_STORAGE_KEY("Make a new key"),
+    /** Asks Android's keystore for the key again. Changes nothing, so it does not ask first. */
+    RETRY_STORAGE_KEY("Try again")
 }
 
 data class PrivacyRow(
@@ -767,15 +769,41 @@ object PrivacyReport {
                     )
                 }
             }
-            StorageState.KEY_UNREADABLE -> PrivacyRow(
+            // Out of reach, and a restart of the phone has not been tried since: it may well come
+            // back, so nothing here can delete anything.
+            StorageState.KEY_UNREADABLE -> if (!storage.restartDidNotHelp) {
+                PrivacyRow(
+                    id = "storage", title = title, state = CheckState.OFF, tone = ProfileTone.BAD,
+                    evidence = Evidence.ANDROID, value = "Key unavailable",
+                    action = PrivacyAction.RETRY_STORAGE_KEY,
+                    detail = "Android's keystore did not hand over the key for your saved servers" +
+                        (if (storage.unreadable > 0) ", so $unreadable cannot be opened right now and $are not in your lists" else "") +
+                        ". Nothing has been deleted, and nothing can be removed from here while the key may still come " +
+                        "back. Restarting the phone often fixes this. Until it is fixed, anything you add is stored " +
+                        "unencrypted."
+                )
+            } else {
+                PrivacyRow(
+                    id = "storage", title = title, state = CheckState.OFF, tone = ProfileTone.BAD,
+                    evidence = Evidence.ANDROID, value = "Key unavailable",
+                    action = if (storage.unreadable > 0) PrivacyAction.REMOVE_UNREADABLE else PrivacyAction.RESET_STORAGE_KEY,
+                    detail = "Android's keystore is still not handing over the key for your saved servers, after the " +
+                        "phone was restarted" +
+                        (if (storage.unreadable > 0) ", so $unreadable cannot be opened and $are not in your lists" else "") +
+                        ". Nothing has been deleted. Until this is fixed, anything you add is stored unencrypted. " +
+                        "If you do not expect the key to come back, " +
+                        (if (storage.unreadable > 0) "remove $them and add your servers again." else "make a new key.")
+                )
+            }
+            StorageState.KEY_LOST -> PrivacyRow(
                 id = "storage", title = title, state = CheckState.OFF, tone = ProfileTone.BAD,
-                evidence = Evidence.ANDROID, value = "Key unavailable",
+                evidence = Evidence.ANDROID, value = "Key lost",
                 action = if (storage.unreadable > 0) PrivacyAction.REMOVE_UNREADABLE else PrivacyAction.RESET_STORAGE_KEY,
-                detail = "Android's keystore did not hand over the key for your saved servers" +
-                    (if (storage.unreadable > 0) ", so $unreadable cannot be opened right now and $are not in your lists" else "") +
-                    ". Nothing has been deleted. Restarting the phone often fixes this. Until it is fixed, anything " +
-                    "you add is stored unencrypted. If a restart does not help, " +
-                    (if (storage.unreadable > 0) "remove $them and add your servers again." else "make a new key.")
+                detail = "The key for your saved servers is gone: Android's keystore no longer has it, or the part of " +
+                    "it that is kept with the app is damaged" +
+                    (if (storage.unreadable > 0) ". So $unreadable can no longer be opened and $are not in your lists" else "") +
+                    ". Nothing has been deleted. Until there is a new key, anything you add is stored unencrypted. " +
+                    (if (storage.unreadable > 0) "Remove $them and add your servers again." else "Make a new key to encrypt what you add.")
             )
             StorageState.KEYSTORE_UNAVAILABLE -> PrivacyRow(
                 id = "storage", title = title, state = CheckState.OFF, tone = ProfileTone.WARNING,

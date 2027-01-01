@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
 import android.security.keystore.KeyPermanentlyInvalidatedException
@@ -34,10 +35,20 @@ enum class StorageState {
     KEYSTORE_UNAVAILABLE,
 
     /**
-     * Secrets were encrypted earlier, and the key they were encrypted with cannot be read now.
-     * They stay where they are; new secrets are stored unencrypted until this is resolved.
+     * Secrets were encrypted earlier, and the key they were encrypted with is out of reach right
+     * now: the keystore did not hand it over, or the file it is kept in could not be read. That
+     * can pass by itself or with a restart of the phone, so the secrets stay where they are, and
+     * they can be removed only once a restart has not helped. New secrets are stored unencrypted
+     * until the key is back.
      */
-    KEY_UNREADABLE
+    KEY_UNREADABLE,
+
+    /**
+     * Secrets were encrypted earlier, and the key they were encrypted with is gone: the keystore
+     * no longer holds it, or what the app stored of it is damaged. Waiting does not bring it
+     * back. The secrets stay where they are until the user removes them.
+     */
+    KEY_LOST
 }
 
 /** Where Android says the key that guards the storage key is kept. */
@@ -50,6 +61,18 @@ enum class KeyProtection(val label: String) {
 
 /** The wrapping key is gone, or is not the one that wrapped this storage key. Waiting will not help. */
 internal class KeyLostException(message: String, cause: Throwable? = null) : Exception(message, cause)
+
+/**
+ * What it means when the keystore says it has no such key. From Android 12 it says so only after
+ * it has looked and found none. Before that the same answer also comes back when the keystore
+ * could not be reached at all, so there it settles nothing and the key is asked for again.
+ */
+internal fun missingKeystoreKey(sdkInt: Int): Exception =
+    if (sdkInt >= Build.VERSION_CODES.S) {
+        KeyLostException("the keystore no longer holds the key")
+    } else {
+        IllegalStateException("the keystore did not return the key")
+    }
 
 /** Keeps a key the app can use but never see, and encrypts the storage key with it. */
 internal interface KeyWrapper {
@@ -101,7 +124,10 @@ internal class AndroidKeystoreWrapper(private val alias: String = ALIAS) : KeyWr
 
     override fun unwrap(wrapped: ByteArray): ByteArray {
         if (wrapped.size <= NONCE_BYTES + TAG_BYTES) throw KeyLostException("the stored key is damaged")
-        val key = existingKey() ?: throw KeyLostException("the keystore no longer holds the key")
+        // Asked outside the try below on purpose. When asking fails, because the keystore is busy
+        // or not running yet, that says nothing about the key: the error goes up as it is, and
+        // the caller asks again later.
+        val key = existingKey() ?: throw missingKeystoreKey(Build.VERSION.SDK_INT)
         try {
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BYTES * 8, wrapped, 0, NONCE_BYTES))
@@ -164,14 +190,19 @@ internal class AndroidKeystoreWrapper(private val alias: String = ALIAS) : KeyWr
  *
  * It never throws and never deletes. When the keystore cannot be used, values are stored the way
  * they were before this class existed and [state] says so. When a stored value cannot be opened,
- * [open] returns null and the value stays where it is, in case the keystore recovers.
+ * [open] returns null and the value stays where it is, in case the keystore recovers. The one
+ * exception is [reset], which gives up a key, and only one that is beyond recovery
+ * ([unreadableIsFinal]).
  */
 class StorageCipher internal constructor(
     private val keyFile: File,
     private val wrapper: KeyWrapper,
     private val random: SecureRandom = SecureRandom(),
+    /** Milliseconds since the phone started. */
     private val clock: () -> Long = SystemClock::elapsedRealtime,
-    private val pause: (Long) -> Unit = ::pauseOffTheMainThread
+    private val pause: (Long) -> Unit = ::pauseOffTheMainThread,
+    /** How many times the phone has been started, or null when Android does not say. */
+    private val bootCount: () -> Int? = { null }
 ) {
     private val lock = Any()
 
@@ -180,6 +211,15 @@ class StorageCipher internal constructor(
     private var lostForGood = false
     private var retryAt = 0L
     private var protection: KeyProtection? = null
+
+    /**
+     * The start of the phone during which the key was first found out of reach: a number in a
+     * small file next to the key. It is there only while the key is out of reach.
+     */
+    private val outOfReachSince = File(keyFile.parentFile, keyFile.name + OUT_OF_REACH_SUFFIX)
+
+    /** The key was already out of reach before the phone was last started. */
+    private var outOfReachBeforeThisStart = false
 
     private val _state = MutableStateFlow<StorageState?>(null)
 
@@ -223,6 +263,36 @@ class StorageCipher internal constructor(
         return state()
     }
 
+    /**
+     * Whether what cannot be opened is beyond recovery. Only then may it be deleted, or its key
+     * given up.
+     *
+     * It is while the key is in hand: what does not open then was encrypted with another key, or
+     * is damaged. It is when the key is gone ([StorageState.KEY_LOST]) and when there is no stored
+     * key at all ([StorageState.KEYSTORE_UNAVAILABLE]), because then nothing could ever open it.
+     *
+     * While the key is only out of reach ([StorageState.KEY_UNREADABLE]) it is not, because a
+     * keystore that does not answer usually answers again later, and a restart of the phone is
+     * what brings it back. Only when the key was already out of reach before the phone was last
+     * started, and the phone has since been running long enough for its keystore to be up, is
+     * waiting given up on.
+     *
+     * @param askAgain ask the keystore now, whatever it said before: for the moment just before
+     *   something is deleted, so that an answer from a minute ago does not decide it
+     */
+    fun unreadableIsFinal(askAgain: Boolean = false): Boolean {
+        synchronized(lock) {
+            if (key == null && (askAgain || !loaded)) load()
+            return key != null || unreadableIsFinalLocked()
+        }
+    }
+
+    private fun unreadableIsFinalLocked(): Boolean = when (_state.value) {
+        StorageState.KEY_LOST, StorageState.KEYSTORE_UNAVAILABLE -> true
+        StorageState.KEY_UNREADABLE -> outOfReachBeforeThisStart && clock() >= KEYSTORE_SETTLE_MILLIS
+        StorageState.ENCRYPTED, null -> false
+    }
+
     /** Where Android keeps the wrapping key. Only meaningful while [state] is [StorageState.ENCRYPTED]. */
     fun keyProtection(): KeyProtection {
         if (currentKey() == null) return KeyProtection.UNKNOWN
@@ -248,8 +318,7 @@ class StorageCipher internal constructor(
         } catch (_: IOException) {
             // The file is there and cannot be read right now. Nothing says the key is gone, so it
             // is asked for again later, and no new key is made over it.
-            retryAt = clock() + RETRY_AFTER_MILLIS
-            _state.value = StorageState.KEY_UNREADABLE
+            outOfReach()
             return
         }
         if (wrapped == null) {
@@ -262,14 +331,42 @@ class StorageCipher internal constructor(
                 return
             } catch (_: KeyLostException) {
                 lostForGood = true
-                break
+                _state.value = StorageState.KEY_LOST
+                return
             } catch (_: Exception) {
                 // The keystore can fail for a moment, for example just after the phone starts.
                 if (attempt < UNWRAP_ATTEMPTS) pause(RETRY_PAUSE_MILLIS * attempt)
             }
         }
+        outOfReach()
+    }
+
+    /** The key is there as far as anyone can tell, and cannot be had right now. */
+    private fun outOfReach() {
+        lostForGood = false
         retryAt = clock() + RETRY_AFTER_MILLIS
+        outOfReachBeforeThisStart = wasOutOfReachBeforeThisStart()
         _state.value = StorageState.KEY_UNREADABLE
+    }
+
+    /**
+     * Notes during which start of the phone the key was first out of reach, and answers whether
+     * that was an earlier one than this. Without a count from Android it cannot tell, and says no.
+     */
+    private fun wasOutOfReachBeforeThisStart(): Boolean {
+        val thisStart = bootCount() ?: return false
+        val firstSeen = try {
+            if (outOfReachSince.exists()) outOfReachSince.readText().trim().toIntOrNull() else null
+        } catch (_: IOException) {
+            null
+        }
+        if (firstSeen != null) return firstSeen != thisStart
+        try {
+            outOfReachSince.writeText(thisStart.toString())
+        } catch (_: IOException) {
+            // Then it is noted the next time.
+        }
+        return false
     }
 
     private fun createKey() {
@@ -291,6 +388,8 @@ class StorageCipher internal constructor(
         key = SecretKeySpec(raw, "AES")
         raw.fill(0)
         lostForGood = false
+        outOfReachBeforeThisStart = false
+        outOfReachSince.delete()
         _state.value = StorageState.ENCRYPTED
     }
 
@@ -441,20 +540,27 @@ class StorageCipher internal constructor(
     // ------------------------------------------------------------------ starting over
 
     /**
-     * Forgets the key and makes a new one. Everything encrypted with the old key can never be
+     * Gives up the key and makes a new one. Everything encrypted with the old key can never be
      * opened again, so this is only for the user to decide, once those values are given up.
+     *
+     * It gives up only a key that is beyond recovery ([unreadableIsFinal]). A key that is in hand
+     * still opens what was stored with it, and one that is only out of reach may come back, so
+     * both are left alone and the state is returned as it is.
      */
     fun reset(): StorageState {
         synchronized(lock) {
-            key = null
-            protection = null
-            opened.evictAll()
-            keyFile.delete()
-            runCatching { wrapper.delete() }
-            loaded = false
-            lostForGood = false
-            retryAt = 0L
-            _state.value = null
+            if (key == null && loaded && unreadableIsFinalLocked()) {
+                protection = null
+                opened.evictAll()
+                keyFile.delete()
+                outOfReachSince.delete()
+                runCatching { wrapper.delete() }
+                loaded = false
+                lostForGood = false
+                outOfReachBeforeThisStart = false
+                retryAt = 0L
+                _state.value = null
+            }
         }
         return state()
     }
@@ -486,6 +592,15 @@ class StorageCipher internal constructor(
         private const val UNWRAP_ATTEMPTS = 3
         private const val RETRY_PAUSE_MILLIS = 150L
         private const val RETRY_AFTER_MILLIS = 60_000L
+
+        /** The name of the key file, followed by this: where the first failure to reach the key is noted. */
+        internal const val OUT_OF_REACH_SUFFIX = ".out-of-reach"
+
+        /**
+         * How long after the phone starts its keystore is given to come up, before a key that a
+         * restart did not bring back is taken to be one that will not come back.
+         */
+        internal const val KEYSTORE_SETTLE_MILLIS = 5 * 60_000L
         private const val OPENED_CACHE_CHARS = 16 * 1024 * 1024
         private const val CACHE_KEY_HEAD = 16
         private const val CACHE_KEY_TAIL = 22
@@ -495,10 +610,19 @@ class StorageCipher internal constructor(
 
         /** The one cipher of this process. */
         fun get(context: Context): StorageCipher = instance ?: synchronized(this) {
+            val appContext = context.applicationContext
             instance ?: StorageCipher(
-                keyFile = File(context.applicationContext.noBackupFilesDir, KEY_FILE_NAME),
-                wrapper = AndroidKeystoreWrapper()
+                keyFile = File(appContext.noBackupFilesDir, KEY_FILE_NAME),
+                wrapper = AndroidKeystoreWrapper(),
+                bootCount = { startsOfThePhone(appContext) }
             ).also { instance = it }
+        }
+
+        /** Android counts how often the phone has been started. Null when it does not say. */
+        private fun startsOfThePhone(context: Context): Int? = try {
+            Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT)
+        } catch (_: Exception) {
+            null
         }
 
         /** Tests only: use [cipher] everywhere, or go back to the real one with null. */

@@ -463,6 +463,7 @@ fun NothingVpnApp(
                                     resolveServerConfig = vpnViewModel::resolveServerConfig,
                                     onRunExitCheck = vpnViewModel::runExitCheck,
                                     onRemoveUnreadable = vpnViewModel::removeUnreadableSavedServers,
+                                    onRetryStorageKey = vpnViewModel::retrySavedServersKey,
                                     onUpdateSettings = vpnViewModel::updateSettings,
                                     onClearXrayLogs = vpnViewModel::clearXrayLogs,
                                     onShowMessage = vpnViewModel::showMessage,

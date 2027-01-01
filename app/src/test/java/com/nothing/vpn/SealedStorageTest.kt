@@ -6,6 +6,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.nothing.vpn.data.ActiveTunnelSnapshot
 import com.nothing.vpn.data.AppSettingsState
 import com.nothing.vpn.data.KeyProtection
+import com.nothing.vpn.data.Removal
 import com.nothing.vpn.data.SavedTunnel
 import com.nothing.vpn.data.ServerEntity
 import com.nothing.vpn.data.StorageCipher
@@ -24,6 +25,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -51,12 +53,21 @@ class SealedStorageTest {
     private val keyFile = File(context.noBackupFilesDir, "sealed-storage-test.key")
     private val databaseName = "sealed-storage-test.db"
     private val keystore = FakeKeystore()
+
+    /** Milliseconds since the phone started. */
     private var now = 0L
+
+    /** How often the phone has been started, as Android counts it. */
+    private var boots = 1
     private val opened = mutableListOf<VpnDatabase>()
+
+    /** Where the cipher notes during which start of the phone the key was first out of reach. */
+    private val note = File(context.noBackupFilesDir, "sealed-storage-test.key" + StorageCipher.OUT_OF_REACH_SUFFIX)
 
     /** A start of the app: a new cipher over the same key file, used by every store. */
     private fun start(keystore: FakeKeystore = this.keystore): StorageCipher =
-        StorageCipher(keyFile, keystore, clock = { now }, pause = { }).also { StorageCipher.replaceForTest(it) }
+        StorageCipher(keyFile, keystore, clock = { now }, pause = { }, bootCount = { boots })
+            .also { StorageCipher.replaceForTest(it) }
 
     private fun open(cipher: StorageCipher): VpnDatabase = VpnDatabase.build(context, databaseName, cipher).also { opened += it }
 
@@ -79,6 +90,7 @@ class SealedStorageTest {
         closeAll()
         context.deleteDatabase(databaseName)
         keyFile.delete()
+        note.delete()
         settingsFile().edit().clear().commit()
         cacheFiles().forEach { it.delete() }
     }
@@ -88,6 +100,7 @@ class SealedStorageTest {
         closeAll()
         context.deleteDatabase(databaseName)
         keyFile.delete()
+        note.delete()
         settingsFile().edit().clear().commit()
         cacheFiles().forEach { it.delete() }
         StorageCipher.replaceForTest(null)
@@ -357,7 +370,7 @@ class SealedStorageTest {
         assertNull(SubscriptionCache.read(context, SUB_URL))
 
         val report = withTimeout(10_000) { db.protection().report.first { it.unreadableServers == 3 && it.unreadableSubscriptions == 1 } }
-        assertEquals(StorageState.KEY_UNREADABLE, report.state)
+        assertEquals(StorageState.KEY_LOST, report.state)
         assertEquals(4, report.unreadable)
         assertEquals("nothing was deleted", 3, db.storedDao().getAllServersOnce().size)
         assertEquals(1, cacheFiles().size)
@@ -367,7 +380,7 @@ class SealedStorageTest {
         assertEquals(listOf("added-later.example.org"), dao.getAllServersOnce().map { it.host })
 
         // The user gives the old ones up.
-        assertEquals(4, db.protection().removeUnreadable())
+        assertEquals(Removal.Done(4, StorageState.ENCRYPTED), db.protection().removeUnreadable())
         assertEquals(StorageState.ENCRYPTED, cipher.state())
         assertEquals(listOf("added-later.example.org"), dao.getAllServersOnce().map { it.host })
         assertEquals(1, db.storedDao().getAllServersOnce().size)
@@ -394,7 +407,7 @@ class SealedStorageTest {
         assertEquals(KeyProtection.SECURE_HARDWARE, report.protection)
         assertEquals(2, db.storedDao().getAllServersOnce().size)
 
-        assertEquals(1, db.protection().removeUnreadable())
+        assertEquals(Removal.Done(1, StorageState.ENCRYPTED), db.protection().removeUnreadable())
         assertEquals(listOf(vless.host), db.storedDao().getAllServersOnce().map { it.host })
     }
 
@@ -407,8 +420,119 @@ class SealedStorageTest {
         val db = open(start())
         // Nothing has read the servers or the subscriptions in this run.
         val report = withTimeout(10_000) { db.protection().report.first { it.unreadableServers == 3 && it.unreadableSubscriptions == 1 } }
-        assertEquals(StorageState.KEY_UNREADABLE, report.state)
+        assertEquals(StorageState.KEY_LOST, report.state)
         assertEquals(4, report.unreadable)
+    }
+
+    @Test
+    fun `while the key may still come back nothing is removed, and once it is back nothing is missing`() = runBlocking {
+        useTheApp(open(start()))
+        closeAll()
+        val keyBefore = keyFile.readBytes()
+        val keystoreKey = keystore.key!!.copyOf()
+
+        // The keystore is busy, as it can be for a while after the phone starts.
+        keystore.failuresLeft = 1_000_000
+        val cipher = start()
+        val db = open(cipher)
+        val dao = db.vpnDao()
+        val report = withTimeout(10_000) { db.protection().report.first { it.unreadable == 4 } }
+        assertEquals(StorageState.KEY_UNREADABLE, report.state)
+        assertFalse("nothing says a restart was tried", report.restartDidNotHelp)
+
+        // A server added meanwhile is stored as it is.
+        dao.insertServer(trojan.copy(host = "added-meanwhile.example.org"))
+
+        // Whatever a screen offered: asking to remove what cannot be opened is refused...
+        assertEquals(Removal.Kept, db.protection().removeUnreadable())
+        // ...and the two stores beside the database refuse by themselves as well.
+        VpnPreferencesStore(context).dropUnreadable()
+        assertEquals(0, SubscriptionCache.dropUnreadable(context))
+
+        assertEquals("every server is still stored", 4, db.storedDao().getAllServersOnce().size)
+        assertEquals(1, db.storedDao().getSubscriptionsOnce().size)
+        assertEquals("the downloaded list is still there", 1, cacheFiles().size)
+        flushSettings()
+        assertTrue("so is the saved connection", settingsFile().contains("snap_xray_json"))
+        assertTrue(settingsFile().contains("active_sub_url"))
+        assertArrayEquals("the key file is untouched", keyBefore, keyFile.readBytes())
+        assertArrayEquals("and the keystore's key was not deleted", keystoreKey, keystore.key)
+        assertEquals(StorageState.KEY_UNREADABLE, cipher.state())
+
+        // The keystore comes round, and everything is where it was.
+        keystore.failuresLeft = 0
+        assertEquals(StorageState.ENCRYPTED, db.protection().retryKey())
+        assertEquals(
+            setOf(trojan.host, vless.host, socks.host, "added-meanwhile.example.org"),
+            dao.getAllServersOnce().map { it.host }.toSet()
+        )
+        assertNotNull(dao.getSubscriptionByUrl(SUB_URL))
+        assertEquals(snapshot, VpnPreferencesStore(context).loadActiveTunnelSnapshot())
+        assertEquals(downloadedList, SubscriptionCache.read(context, SUB_URL))
+        assertTrue(
+            "what was added while the key was away is encrypted now",
+            db.storedDao().getAllServersOnce().first { it.host == "added-meanwhile.example.org" }
+                .uuidOrPassword.startsWith("nvpn:sealed:v1:")
+        )
+        val after = withTimeout(10_000) { db.protection().report.first { it.state == StorageState.ENCRYPTED } }
+        assertEquals(0, after.unreadable)
+    }
+
+    @Test
+    fun `when a restart of the phone did not bring the key back, the user can give up what it protects`() = runBlocking {
+        useTheApp(open(start()))
+        closeAll()
+
+        boots = 3
+        keystore.failuresLeft = 1_000_000
+        val first = open(start())
+        assertFalse(withTimeout(10_000) { first.protection().report.first { it.unreadable == 4 } }.restartDidNotHelp)
+        closeAll()
+
+        // The phone is restarted. Ten minutes later the keystore still does not answer.
+        boots = 4
+        now = 10 * 60_000L
+        val cipher = start()
+        val db = open(cipher)
+        val dao = db.vpnDao()
+        val report = withTimeout(10_000) { db.protection().report.first { it.unreadable == 4 } }
+        assertEquals(StorageState.KEY_UNREADABLE, report.state)
+        assertTrue(report.restartDidNotHelp)
+        dao.insertServer(trojan.copy(host = "added-later.example.org"))
+
+        // The keystore still fails, so no new key can be made either, and the answer says so.
+        assertEquals(Removal.Done(4, StorageState.KEYSTORE_UNAVAILABLE), db.protection().removeUnreadable())
+        assertEquals(listOf("added-later.example.org"), dao.getAllServersOnce().map { it.host })
+        assertEquals(1, db.storedDao().getAllServersOnce().size)
+        assertTrue(db.storedDao().getSubscriptionsOnce().isEmpty())
+        assertTrue(cacheFiles().isEmpty())
+        assertFalse(settingsFile().contains("snap_xray_json"))
+        assertFalse("the key that did not come back is given up", keyFile.exists())
+        val after = withTimeout(10_000) { db.protection().report.first { it.unreadable == 0 } }
+        assertEquals(StorageState.KEYSTORE_UNAVAILABLE, after.state)
+    }
+
+    @Test
+    fun `a key that is back when the user goes to remove everything saves all of it`() = runBlocking {
+        useTheApp(open(start()))
+        closeAll()
+
+        boots = 3
+        keystore.failuresLeft = 1_000_000
+        assertEquals(StorageState.KEY_UNREADABLE, start().state())
+        boots = 4
+        now = 10 * 60_000L
+        val db = open(start())
+        assertTrue(withTimeout(10_000) { db.protection().report.first { it.unreadable == 4 } }.restartDidNotHelp)
+
+        // The screen offers to remove them. Before the user has confirmed, the keystore answers
+        // again. The keystore is asked afresh before anything is deleted, so nothing is.
+        keystore.failuresLeft = 0
+        assertEquals(Removal.Done(0, StorageState.ENCRYPTED), db.protection().removeUnreadable())
+        assertEquals(3, db.vpnDao().getAllServersOnce().size)
+        assertNotNull(db.vpnDao().getSubscriptionByUrl(SUB_URL))
+        assertEquals(snapshot, VpnPreferencesStore(context).loadActiveTunnelSnapshot())
+        assertEquals(downloadedList, SubscriptionCache.read(context, SUB_URL))
     }
 
     @Test

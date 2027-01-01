@@ -278,8 +278,12 @@ class VpnPreferencesStore(context: Context) {
         if (changed) editor.apply()
     }
 
-    /** Removes the secrets that are encrypted with a key that no longer exists. */
+    /**
+     * Removes the secrets that can never be opened again: those encrypted with a key that no
+     * longer exists. Removes nothing while the key is only out of reach and may come back.
+     */
     internal fun dropUnreadable() {
+        if (!cipher.unreadableIsFinal()) return
         if (unreadable("snap_xray_json", Purpose.TUNNEL_CONFIG)) clearActiveTunnelSnapshot()
         if (unreadable("active_sub_url", Purpose.ACTIVE_SUBSCRIPTION)) prefs.edit().remove("active_sub_url").apply()
     }

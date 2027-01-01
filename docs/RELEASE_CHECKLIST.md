@@ -82,6 +82,14 @@ packet capture (or the router's own) is needed for the lines marked **capture**.
 - [ ] Privacy Center › Saved servers says **Encrypted** and names where Android keeps the key. On a
       phone with a hardware keystore it says the key cannot be copied out; on one without, it says
       Android does not report hardware protection.
+- [ ] Debug build on an emulator, keystore stopped (`adb root`, `adb shell stop keystore2`), app
+      started afresh: Saved servers says **Key unavailable** and offers only *Try again*. Nothing
+      can be removed, and the servers are still in the app's database. Start the keystore again
+      and press *Try again*: every server is back.
+- [ ] Debug build, after deleting the app's key file
+      (`adb shell run-as <package> rm no_backup/saved-data.key`) and starting the app afresh: Saved
+      servers says **Encrypted, some unreadable** and counts them. *Remove unreadable* asks for
+      confirmation before anything is deleted.
 - [ ] Debug build, after adding a server and a subscription and connecting: searching the app's
       data for the server's password and the subscription's token finds nothing, for example
       `adb shell run-as <package> grep -rl <password> .`

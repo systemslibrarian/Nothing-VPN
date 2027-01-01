@@ -10,9 +10,11 @@ import androidx.lifecycle.viewModelScope
 import com.nothing.vpn.data.AppSettingsState
 import com.nothing.vpn.data.FetchingProgressState
 import com.nothing.vpn.data.FetchingStage
+import com.nothing.vpn.data.Removal
 import com.nothing.vpn.data.ServerEntity
 import com.nothing.vpn.data.ServerCategory
 import com.nothing.vpn.data.StorageReport
+import com.nothing.vpn.data.StorageState
 import com.nothing.vpn.data.categoryLabel
 import com.nothing.vpn.data.SubscriptionCache
 import com.nothing.vpn.data.SubscriptionEntity
@@ -198,14 +200,16 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     /** The user gave up the saved servers that can no longer be opened. */
     fun removeUnreadableSavedServers() {
         viewModelScope.launch {
-            val removed = VpnDatabase.getInstance(getApplication<Application>()).protection().removeUnreadable()
-            showMessage(
-                when (removed) {
-                    0 -> "Done. New servers will be encrypted."
-                    1 -> "Removed 1 item that could not be opened."
-                    else -> "Removed $removed items that could not be opened."
-                }
-            )
+            val removal = VpnDatabase.getInstance(getApplication<Application>()).protection().removeUnreadable()
+            showMessage(removalMessage(removal))
+        }
+    }
+
+    /** The user asked Android's keystore for the key to the saved servers once more. */
+    fun retrySavedServersKey() {
+        viewModelScope.launch {
+            val state = VpnDatabase.getInstance(getApplication<Application>()).protection().retryKey()
+            showMessage(keyRetryMessage(state))
         }
     }
 
@@ -1213,6 +1217,32 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         Companion.buildExportBackupPayload(servers, fetcher)
 
     companion object {
+        /** What the banner says after the user asked to remove what cannot be opened. */
+        internal fun removalMessage(removal: Removal): String = when (removal) {
+            Removal.Kept -> "Nothing was removed. The key may still come back, and your saved servers with it."
+            is Removal.Done -> {
+                val removed = when (removal.items) {
+                    0 -> "Done."
+                    1 -> "Removed 1 item that could not be opened."
+                    else -> "Removed ${removal.items} items that could not be opened."
+                }
+                when {
+                    removal.state != StorageState.ENCRYPTED ->
+                        "$removed Android's keystore could not make a new key, so what you add is stored unencrypted."
+                    removal.items == 0 -> "$removed New servers will be encrypted."
+                    else -> removed
+                }
+            }
+        }
+
+        /** What the banner says after the user asked the keystore for the key again. */
+        internal fun keyRetryMessage(state: StorageState): String = when (state) {
+            StorageState.ENCRYPTED -> "The key is back. Your saved servers can be opened again."
+            StorageState.KEY_UNREADABLE -> "Still no key from Android's keystore. Nothing was changed."
+            StorageState.KEY_LOST -> "Android's keystore says the key is gone."
+            StorageState.KEYSTORE_UNAVAILABLE -> "Android's keystore cannot make a key on this phone."
+        }
+
         fun buildExportBackupPayload(
             servers: List<ServerEntity>,
             fetcher: V2RayParserAndFetcher = V2RayParserAndFetcher()

@@ -4,10 +4,12 @@ import android.content.Context
 import android.util.Base64
 import androidx.test.core.app.ApplicationProvider
 import com.nothing.vpn.data.AndroidKeystoreWrapper
+import com.nothing.vpn.data.KeyLostException
 import com.nothing.vpn.data.KeyProtection
 import com.nothing.vpn.data.StorageCipher
 import com.nothing.vpn.data.StorageCipher.Companion.Purpose
 import com.nothing.vpn.data.StorageState
+import com.nothing.vpn.data.missingKeystoreKey
 import java.io.File
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
@@ -32,23 +34,34 @@ class StorageCipherTest {
 
     private val context: Context = ApplicationProvider.getApplicationContext()
     private val keyFile = File(context.noBackupFilesDir, "cipher-test.key")
+
+    /** Where the cipher notes during which start of the phone the key was first out of reach. */
+    private val note = File(context.noBackupFilesDir, "cipher-test.key" + StorageCipher.OUT_OF_REACH_SUFFIX)
     private val keystore = FakeKeystore()
+
+    /** Milliseconds since the phone started. */
     private var now = 0L
     private var paused = 0L
 
+    /** How often the phone has been started, as Android counts it. Null when it does not say. */
+    private var boots: Int? = 7
+
+    /** A start of the app: a new cipher over the same key file. */
     private fun cipher(keystore: FakeKeystore = this.keystore) =
-        StorageCipher(keyFile, keystore, clock = { now }, pause = { paused += it })
+        StorageCipher(keyFile, keystore, clock = { now }, pause = { paused += it }, bootCount = { boots })
 
     private val secret = "trojan://correct-horse-battery@nl.example.org:8443?security=tls#NL"
 
     @Before
     fun setUp() {
         keyFile.delete()
+        note.delete()
     }
 
     @After
     fun tearDown() {
         keyFile.delete()
+        note.delete()
     }
 
     // ------------------------------------------------------------ the encryption itself
@@ -177,7 +190,7 @@ class StorageCipherTest {
         // The app's files copied to another phone: the same key file, a keystore without the key.
         val elsewhere = cipher(FakeKeystore())
         assertNull(elsewhere.open(Purpose.LINK, stored))
-        assertEquals(StorageState.KEY_UNREADABLE, elsewhere.state())
+        assertEquals(StorageState.KEY_LOST, elsewhere.state())
         assertArrayEquals("the key file is left alone", file, keyFile.readBytes())
     }
 
@@ -258,7 +271,7 @@ class StorageCipherTest {
         assertNull(lost.open(Purpose.TUNNEL_CONFIG, stored))
         assertFalse(lost.keyMayReturn())
         val unwraps = keystore.unwraps
-        assertEquals(StorageState.KEY_UNREADABLE, lost.retryNow())
+        assertEquals(StorageState.KEY_LOST, lost.retryNow())
         assertEquals("a lost key is not asked for again", unwraps, keystore.unwraps)
         assertFalse(lost.keyMayReturn())
 
@@ -276,7 +289,7 @@ class StorageCipherTest {
 
         val cipher = cipher()
         assertNull(cipher.open(Purpose.LINK, old))
-        assertEquals(StorageState.KEY_UNREADABLE, cipher.state())
+        assertEquals(StorageState.KEY_LOST, cipher.state())
         now += 10 * 60_000
         assertNull("waiting does not bring a lost key back", cipher.open(Purpose.LINK, old))
 
@@ -294,7 +307,7 @@ class StorageCipherTest {
         keyFile.writeBytes(byteArrayOf(1, 2, 3))
 
         val cipher = cipher()
-        assertEquals(StorageState.KEY_UNREADABLE, cipher.state())
+        assertEquals(StorageState.KEY_LOST, cipher.state())
         assertNull(cipher.open(Purpose.LINK, stored))
         assertArrayEquals(byteArrayOf(1, 2, 3), keyFile.readBytes())
         assertEquals("no new key behind the user's back", 1, keystore.wraps)
@@ -332,6 +345,172 @@ class StorageCipherTest {
             if (keyFile.isDirectory) keyFile.delete()
             aside.delete()
         }
+    }
+
+    // ------------------------------------------------------------ what may be given up, and when
+
+    @Test
+    fun `a key that is only out of reach is never given up`() {
+        val stored = cipher().seal(Purpose.LINK, secret)
+        val file = keyFile.readBytes()
+        val keystoreKey = keystore.key!!.copyOf()
+
+        keystore.failuresLeft = 1_000_000
+        val cipher = cipher()
+        assertEquals(StorageState.KEY_UNREADABLE, cipher.state())
+        assertFalse(cipher.unreadableIsFinal())
+        assertFalse("nor when the keystore is asked afresh", cipher.unreadableIsFinal(askAgain = true))
+
+        // However long it lasts: without a restart of the phone nothing says it will not come back.
+        now += 24 * 60 * 60_000L
+        assertFalse(cipher.unreadableIsFinal(askAgain = true))
+        assertEquals("starting over is refused", StorageState.KEY_UNREADABLE, cipher.reset())
+        assertArrayEquals("the key file is left alone", file, keyFile.readBytes())
+        assertArrayEquals("and so is the keystore's key", keystoreKey, keystore.key)
+        assertEquals("no new key was made", 1, keystore.wraps)
+
+        // So once the keystore answers, everything is back.
+        keystore.failuresLeft = 0
+        assertEquals(StorageState.ENCRYPTED, cipher.retryNow())
+        assertEquals(secret, cipher.open(Purpose.LINK, stored))
+    }
+
+    @Test
+    fun `asking afresh before anything is deleted finds a key that has come back`() {
+        val stored = cipher().seal(Purpose.LINK, secret)
+
+        keystore.failuresLeft = 100
+        val cipher = cipher()
+        assertNull(cipher.open(Purpose.LINK, stored))
+
+        // The keystore is back, and the minute until it is asked again is not over.
+        keystore.failuresLeft = 0
+        assertNull("it is not asked again by itself yet", cipher.open(Purpose.LINK, stored))
+
+        // Whoever is about to delete asks now. With the key in hand, only what still does not
+        // open is beyond recovery, and this value opens.
+        assertTrue(cipher.unreadableIsFinal(askAgain = true))
+        assertEquals(StorageState.ENCRYPTED, cipher.state())
+        assertEquals(secret, cipher.open(Purpose.LINK, stored))
+
+        val file = keyFile.readBytes()
+        assertEquals("a key in hand is not given up", StorageState.ENCRYPTED, cipher.reset())
+        assertEquals(secret, cipher.open(Purpose.LINK, stored))
+        assertEquals("no second key was made", 1, keystore.wraps)
+        assertArrayEquals("the key file is untouched", file, keyFile.readBytes())
+        assertEquals("and the next start of the app still opens it", secret, cipher().open(Purpose.LINK, stored))
+    }
+
+    @Test
+    fun `a key still out of reach after the phone was restarted can be given up, once its keystore had time to come up`() {
+        val stored = cipher().seal(Purpose.LINK, secret)
+
+        boots = 7
+        keystore.failuresLeft = 1_000_000
+        now = 40 * 60_000L
+        val before = cipher()
+        assertEquals(StorageState.KEY_UNREADABLE, before.state())
+        assertFalse("the phone has been on for long, but no restart was tried", before.unreadableIsFinal())
+        assertEquals("when it was first out of reach is noted", "7", note.readText())
+
+        // The phone is restarted, and the keystore still does not answer.
+        boots = 8
+        now = 0L
+        val after = cipher()
+        assertEquals(StorageState.KEY_UNREADABLE, after.state())
+        assertTrue("it is still asked for", after.keyMayReturn())
+        assertFalse("just after a start the keystore may only be slow", after.unreadableIsFinal())
+        now = StorageCipher.KEYSTORE_SETTLE_MILLIS - 1
+        assertFalse(after.unreadableIsFinal(askAgain = true))
+        now = StorageCipher.KEYSTORE_SETTLE_MILLIS
+        assertTrue("the restart did not help", after.unreadableIsFinal())
+        assertTrue("and asked afresh it still does not answer", after.unreadableIsFinal(askAgain = true))
+        assertEquals("the note still says when it began", "7", note.readText())
+
+        // The user gives it up. The keystore still fails, so nothing new can be encrypted either.
+        assertEquals(StorageState.KEYSTORE_UNAVAILABLE, after.reset())
+        assertFalse(keyFile.exists())
+        assertFalse(note.exists())
+        assertNull("the old value stays unreadable", after.open(Purpose.LINK, stored))
+        assertEquals("a new value is stored as it is", secret, after.seal(Purpose.LINK, secret))
+
+        // Once the keystore works again a new key is made by itself.
+        keystore.failuresLeft = 0
+        now += 61_000
+        assertTrue(after.isSealed(after.seal(Purpose.LINK, secret)))
+        assertEquals(StorageState.ENCRYPTED, after.state())
+    }
+
+    @Test
+    fun `a restart that brings the key back forgets that it was out of reach`() {
+        val stored = cipher().seal(Purpose.LINK, secret)
+
+        boots = 7
+        keystore.failuresLeft = 1_000_000
+        assertEquals(StorageState.KEY_UNREADABLE, cipher().state())
+        assertTrue(note.exists())
+
+        // The usual case: the phone is restarted and the keystore answers again.
+        boots = 8
+        keystore.failuresLeft = 0
+        assertEquals(secret, cipher().open(Purpose.LINK, stored))
+        assertFalse("the note goes with the trouble", note.exists())
+
+        // Trouble later during the same start is new trouble, with no restart behind it.
+        keystore.failuresLeft = 1_000_000
+        now = 60 * 60_000L
+        val again = cipher()
+        assertEquals(StorageState.KEY_UNREADABLE, again.state())
+        assertFalse(again.unreadableIsFinal(askAgain = true))
+        assertEquals("8", note.readText())
+    }
+
+    @Test
+    fun `when Android does not count the phone's starts, a key out of reach is not given up`() {
+        cipher().seal(Purpose.LINK, secret)
+
+        boots = null
+        keystore.failuresLeft = 1_000_000
+        now = 60 * 60_000L
+        val cipher = cipher()
+        assertEquals(StorageState.KEY_UNREADABLE, cipher.state())
+        assertFalse("there is nothing to note", note.exists())
+        assertFalse(cipher.unreadableIsFinal(askAgain = true))
+        assertEquals(StorageState.KEY_UNREADABLE, cipher.reset())
+        assertTrue(keyFile.exists())
+    }
+
+    @Test
+    fun `a lost key can be given up at once, and the keystore is asked once more first`() {
+        cipher().seal(Purpose.LINK, secret)
+
+        keystore.key = null // Android says it has no such key
+        val lost = cipher()
+        assertEquals(StorageState.KEY_LOST, lost.state())
+        assertTrue(lost.unreadableIsFinal())
+
+        val asked = keystore.unwraps
+        assertTrue(lost.unreadableIsFinal(askAgain = true))
+        assertEquals("asked again before anything is deleted", asked + 1, keystore.unwraps)
+
+        // The second answer is the one that counts. A keystore that is busy this time has not
+        // said the key is gone, so nothing is given up on the strength of the first answer.
+        keystore.failuresLeft = 50
+        assertFalse(lost.unreadableIsFinal(askAgain = true))
+        assertEquals(StorageState.KEY_UNREADABLE, lost.state())
+        assertTrue(lost.keyMayReturn())
+        assertEquals("starting over is refused", StorageState.KEY_UNREADABLE, lost.reset())
+        assertTrue(keyFile.exists())
+    }
+
+    @Test
+    fun `what the keystore's no such key means depends on the Android version`() {
+        assertTrue(missingKeystoreKey(31) is KeyLostException)
+        assertTrue(missingKeystoreKey(36) is KeyLostException)
+        // Up to Android 11 the keystore gives the same answer when it could not be reached at
+        // all, so there it is no proof that the key is gone.
+        assertFalse(missingKeystoreKey(30) is KeyLostException)
+        assertFalse(missingKeystoreKey(24) is KeyLostException)
     }
 
     // ------------------------------------------------------------ no keystore

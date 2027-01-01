@@ -29,23 +29,45 @@ data class StorageReport(
     val protection: KeyProtection = KeyProtection.UNKNOWN,
     /** Saved servers that are encrypted and cannot be opened. The rest of the app does not see them. */
     val unreadableServers: Int = 0,
-    val unreadableSubscriptions: Int = 0
+    val unreadableSubscriptions: Int = 0,
+    /**
+     * Only with [StorageState.KEY_UNREADABLE]: the key was already out of reach before the phone
+     * was last restarted, so the restart did not bring it back. Only then can what it protects
+     * be given up.
+     */
+    val restartDidNotHelp: Boolean = false
 ) {
     val unreadable: Int get() = unreadableServers + unreadableSubscriptions
 }
 
-/** What the Privacy Center can ask about the protection of saved servers, and the one thing it can do. */
+/** What came of asking to remove what cannot be opened. */
+sealed interface Removal {
+    /** Nothing was deleted and the key was left alone: it may still come back, and everything with it. */
+    data object Kept : Removal
+
+    /**
+     * [items] servers and subscriptions were deleted. [state] is how saved servers are protected
+     * from here on.
+     */
+    data class Done(val items: Int, val state: StorageState) : Removal
+}
+
+/** What the Privacy Center can ask about the protection of saved servers, and the two things it can do. */
 interface SavedDataProtection {
     /** The current state. Emits again whenever it changes. */
     val report: Flow<StorageReport>
+
+    /** Asks Android's keystore for the key again now, instead of at the next minute. Changes nothing else. */
+    suspend fun retryKey(): StorageState
 
     /**
      * Deletes the servers and subscriptions that can no longer be opened, and makes a new key if
      * the old one is gone. Only for the user to decide: what is deleted cannot be brought back.
      *
-     * @return how many servers and subscriptions were deleted
+     * It deletes only what is beyond recovery. While the key is merely out of reach and a restart
+     * of the phone has not been tried, it deletes nothing and answers [Removal.Kept].
      */
-    suspend fun removeUnreadable(): Int
+    suspend fun removeUnreadable(): Removal
 }
 
 /**
@@ -70,6 +92,9 @@ internal class SealedVpnDao(
     private val unreadableServers = MutableStateFlow(0)
     private val unreadableSubscriptions = MutableStateFlow(0)
 
+    /** Counts the times the keystore was asked on the user's say-so, so that the report is made again. */
+    private val asked = MutableStateFlow(0)
+
     private val tidyLock = Mutex()
     @Volatile private var tidied = false
 
@@ -83,8 +108,13 @@ internal class SealedVpnDao(
             launch {
                 while (true) {
                     delay(KEY_RECHECK_MILLIS)
-                    // A change reaches stateFlow, and through it everyone who is watching.
-                    if (cipher.stateFlow.value == StorageState.KEY_UNREADABLE) cipher.state()
+                    if (cipher.stateFlow.value == StorageState.KEY_UNREADABLE) {
+                        // A change reaches stateFlow, and through it everyone who is watching.
+                        cipher.state()
+                        // Still out of reach: the report is made again all the same, because
+                        // what can be done about it changes with time.
+                        asked.value++
+                    }
                 }
             }
             emitAll(cipher.stateFlow)
@@ -92,15 +122,23 @@ internal class SealedVpnDao(
     }
 
     override val report: Flow<StorageReport> =
-        combine(keyState.onEach { if (it != null) recount() }, unreadableServers, unreadableSubscriptions) { _, servers, subscriptions ->
+        combine(keyState.onEach { if (it != null) recount() }, unreadableServers, unreadableSubscriptions, asked) { _, servers, subscriptions, _ ->
             val state = cipher.state()
             StorageReport(
                 state = state,
                 protection = if (state == StorageState.ENCRYPTED) cipher.keyProtection() else KeyProtection.UNKNOWN,
                 unreadableServers = servers,
-                unreadableSubscriptions = subscriptions
+                unreadableSubscriptions = subscriptions,
+                restartDidNotHelp = state == StorageState.KEY_UNREADABLE && cipher.unreadableIsFinal()
             )
         }.distinctUntilChanged().flowOn(Dispatchers.IO)
+
+    override suspend fun retryKey(): StorageState = withContext(Dispatchers.IO) {
+        val state = cipher.retryNow()
+        recount()
+        asked.value++
+        state
+    }
 
     /** Counts what cannot be opened, so the report is right whether or not a list is on screen. */
     private suspend fun recount() {
@@ -231,7 +269,18 @@ internal class SealedVpnDao(
         }
     }
 
-    override suspend fun removeUnreadable(): Int = withContext(Dispatchers.IO) {
+    override suspend fun removeUnreadable(): Removal = withContext(Dispatchers.IO) {
+        // "Cannot be opened" has two causes, and only one of them is final. With the key in hand,
+        // what still does not open was encrypted with another key and is beyond recovery. With
+        // the key gone, so is everything that was encrypted with it. But a key that is only out
+        // of reach may be back in a minute or after a restart, and deleting then, or making a new
+        // key, would destroy what is merely waiting. So the keystore is asked afresh first, and
+        // what it said a minute ago does not decide what is deleted now.
+        if (!cipher.unreadableIsFinal(askAgain = true)) {
+            asked.value++
+            return@withContext Removal.Kept
+        }
+
         var removed = 0
         db.withTransaction {
             val servers = stored.getAllServersOnce().filter { open(it) == null }.map { it.id }
@@ -243,13 +292,15 @@ internal class SealedVpnDao(
         if (removed > 0) scrub()
         VpnPreferencesStore(appContext).dropUnreadable()
         SubscriptionCache.dropUnreadable(appContext)
-        // With the old values gone there is nothing left to wait for: start again with a new key.
-        if (cipher.state() != StorageState.ENCRYPTED) cipher.reset()
+        // With the old values gone there is nothing left that the old key could open, so a key
+        // that cannot be had is given up for a new one. A key that is in hand is left alone.
+        val state = cipher.reset()
         unreadableServers.value = 0
         unreadableSubscriptions.value = 0
+        asked.value++
         tidied = false
         tidyOnce()
-        removed
+        Removal.Done(removed, state)
     }
 
     // ------------------------------------------------------------------ servers

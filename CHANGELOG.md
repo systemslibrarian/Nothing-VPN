@@ -35,8 +35,10 @@ Notable changes, newest first. Versions follow the release tags.
   by a key that is generated in the Android Keystore and cannot be exported. Server addresses and
   names are not encrypted. Privacy Center › *Saved servers* shows the state and where Android keeps
   the key. What an earlier version stored unencrypted is encrypted the first time this version
-  starts. Nothing is ever deleted because a key could not be read: such servers are hidden, counted
-  in Privacy Center, and removed only if you choose to.
+  starts. Nothing is ever deleted because a key could not be read: such servers are hidden and
+  counted in Privacy Center. While the key may still come back (**Key unavailable**), Privacy
+  Center offers only *Try again*, and nothing can be removed. It offers to remove them when the key
+  is gone for good (**Key lost**), or when a restart of the phone has not brought the key back.
 - **Third-party notices** page in the app, available offline.
 - Certificate pinning from share links (`pcs`, `vcn`), and `wg://` and `socks5h://` links.
 - `PRIVACY.md`, `SECURITY.md`, `CONTRIBUTING.md`, `THIRD_PARTY_NOTICES.md` and a per-release
