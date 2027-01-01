@@ -444,18 +444,52 @@ class PrivacyReportTest {
         assertTrue(single.detail.startsWith("1 saved server is encrypted with a key this phone no longer has, so it cannot be opened and is not"))
         assertTrue(single.detail.contains("Remove it to clear it from storage"))
 
+    }
+
+    @Test
+    fun `while the key may still come back the Privacy Center offers to try again, and nothing that deletes`() {
         val locked = storageRow(StorageReport(StorageState.KEY_UNREADABLE, unreadableServers = 3))
         assertEquals("Key unavailable", locked.value)
         assertEquals(CheckState.OFF, locked.state)
         assertEquals(ProfileTone.BAD, locked.tone)
-        assertEquals(PrivacyAction.REMOVE_UNREADABLE, locked.action)
+        assertEquals("the only thing on offer changes nothing", PrivacyAction.RETRY_STORAGE_KEY, locked.action)
         assertTrue(locked.detail.contains("so 3 saved servers cannot be opened right now and are not in your lists."))
-        assertTrue(locked.detail.contains("Nothing has been deleted. Restarting the phone often fixes this."))
+        assertTrue(locked.detail.contains("Nothing has been deleted, and nothing can be removed from here while the key may still come back."))
+        assertTrue(locked.detail.contains("Restarting the phone often fixes this."))
         assertTrue(locked.detail.contains("anything you add is stored unencrypted"))
+        assertFalse(locked.detail.contains("remove them"))
 
         val lockedAndEmpty = storageRow(StorageReport(StorageState.KEY_UNREADABLE))
-        assertEquals(PrivacyAction.RESET_STORAGE_KEY, lockedAndEmpty.action)
-        assertTrue(lockedAndEmpty.detail.endsWith("If a restart does not help, make a new key."))
+        assertEquals("no new key is made over one that may come back", PrivacyAction.RETRY_STORAGE_KEY, lockedAndEmpty.action)
+        assertFalse(lockedAndEmpty.detail.contains("make a new key"))
+    }
+
+    @Test
+    fun `only when a restart did not help, or the key is gone, can what it protects be given up`() {
+        val stillOut = storageRow(StorageReport(StorageState.KEY_UNREADABLE, unreadableServers = 3, restartDidNotHelp = true))
+        assertEquals("Key unavailable", stillOut.value)
+        assertEquals(PrivacyAction.REMOVE_UNREADABLE, stillOut.action)
+        assertTrue(stillOut.detail.startsWith("Android's keystore is still not handing over the key for your saved servers, after the phone was restarted, so 3 saved servers cannot be opened"))
+        assertTrue(stillOut.detail.contains("Nothing has been deleted."))
+        assertTrue(stillOut.detail.endsWith("If you do not expect the key to come back, remove them and add your servers again."))
+
+        val stillOutAndEmpty = storageRow(StorageReport(StorageState.KEY_UNREADABLE, restartDidNotHelp = true))
+        assertEquals(PrivacyAction.RESET_STORAGE_KEY, stillOutAndEmpty.action)
+        assertTrue(stillOutAndEmpty.detail.endsWith("If you do not expect the key to come back, make a new key."))
+
+        val lost = storageRow(StorageReport(StorageState.KEY_LOST, unreadableServers = 1, unreadableSubscriptions = 2))
+        assertEquals("Key lost", lost.value)
+        assertEquals(CheckState.OFF, lost.state)
+        assertEquals(ProfileTone.BAD, lost.tone)
+        assertEquals(PrivacyAction.REMOVE_UNREADABLE, lost.action)
+        assertTrue(lost.detail.startsWith("The key for your saved servers is gone"))
+        assertTrue(lost.detail.contains("So 1 saved server and 2 subscriptions can no longer be opened and are not in your lists."))
+        assertTrue(lost.detail.contains("Nothing has been deleted."))
+        assertTrue(lost.detail.endsWith("Remove them and add your servers again."))
+
+        val lostAndEmpty = storageRow(StorageReport(StorageState.KEY_LOST))
+        assertEquals(PrivacyAction.RESET_STORAGE_KEY, lostAndEmpty.action)
+        assertTrue(lostAndEmpty.detail.endsWith("Make a new key to encrypt what you add."))
     }
 
     @Test

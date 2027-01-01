@@ -31,6 +31,7 @@ how a VPN works), and problems in Xray-core itself, which should go to
 | A hostile server configuration | Every configuration is rewritten before it reaches the core: the app's own inbound replaces any declared ones, management and statistics services are removed, TLS key logging is removed, and logging is forced quiet. A configuration that cannot be made safe is refused instead of run. |
 | Another app on the phone using or probing the proxy | In VPN mode the core opens no listening port while connected. Server tests open a port on this phone only, for a few seconds. |
 | Traffic outside the tunnel when the VPN drops | Android's Always-on VPN with *Block connections without VPN*. The app reports what Android says while connected. |
+| The phone going online without the VPN after a restart | When Android's Always-on VPN or the app's auto-connect starts the VPN and it cannot connect yet (no network, or no answer from the server), the tunnel stays up and keeps trying, so apps that use the VPN have no connection until it does. Before the tunnel is up, and while the saved connection waits for Android's keystore, only Android's *Block connections without VPN* holds traffic back. |
 | IPv6 going around the tunnel | IPv6 is routed into the tunnel and dropped there unless you turn IPv6 on. |
 | A copy of the app's files in the wrong hands (taken with a backup tool, from a computer the phone trusted, or from its storage) | Server passwords, IDs and keys, share links, subscription links, the running tunnel's configuration and downloaded server lists are encrypted with AES-256-GCM. The key is wrapped by a key that is generated in the Android Keystore and cannot be exported, so the files alone do not open them. Server addresses and names are not encrypted. App data is also excluded from Android backup and device-to-device transfer. |
 | A tampered build dependency | The Xray core and the map data are downloaded at pinned versions and checked against SHA-256 values in this repository. The build fails on a mismatch. |
@@ -55,6 +56,8 @@ how a VPN works), and problems in Xray-core itself, which should go to
 
 Root mode and proxy-only mode are outside these guarantees. Root mode is compiled out of every
 build unless the person building it opts in, and Privacy Center shows both as weakening the tunnel.
+In a build with root mode, a VPN that starts by itself makes a single attempt: it does not wait for
+a network or for the server, and stays off when that attempt fails.
 
 ## Checking a release
 

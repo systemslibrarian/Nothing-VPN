@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.SystemClock
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import androidx.annotation.VisibleForTesting
 import androidx.core.app.NotificationCompat
 import com.nothing.vpn.BuildConfig
 import com.nothing.vpn.MainActivity
@@ -21,6 +22,7 @@ import com.nothing.vpn.R
 import com.nothing.vpn.data.ActiveTunnelSnapshot
 import com.nothing.vpn.data.AppSettingsState
 import com.nothing.vpn.data.ProbeUrls
+import com.nothing.vpn.data.SavedTunnel
 import com.nothing.vpn.data.ServerEntity
 import com.nothing.vpn.data.UsageSession
 import com.nothing.vpn.data.UsageStore
@@ -77,6 +79,84 @@ class XrayVpnService : VpnService() {
     }
     private val commandGeneration = AtomicInteger(0)
 
+    /** The number Android gave the most recent start it delivered to [onStartCommand]. */
+    @Volatile
+    private var lastStartId = 0
+
+    /** The command in charge: its number, and the newest start Android had delivered when it took over. */
+    private class Command(val gen: Int, val startId: Int)
+
+    @Volatile
+    private var inCharge = Command(0, 0)
+
+    /**
+     * Stops the service on behalf of the command numbered [gen], unless that command is no longer
+     * the last word.
+     *
+     * It is not when a newer command has taken over: that one decides for itself. And it is not
+     * when Android has a newer start on its way that has not been delivered yet. Android is told
+     * which start the stop is for, and refuses it when there is a newer one. Stopping regardless
+     * would end the service under that start before it could show its notification, which Android
+     * answers by crashing the app.
+     */
+    @VisibleForTesting
+    internal fun stopUnlessStartedAgain(gen: Int) {
+        val command = inCharge
+        if (command.gen == gen) stopSelfResult(command.startId)
+    }
+
+    /** Tests only. The number of the command in charge. */
+    @VisibleForTesting
+    internal fun commandInChargeForTest(): Int = commandGeneration.get()
+
+    /**
+     * Tests only. Runs [task] on the worker, in line with the starts and the cleanups, the way a
+     * check of the tunnel that cannot be interrupted keeps the worker busy.
+     */
+    @VisibleForTesting
+    internal fun runOnWorkerForTest(task: () -> Unit) {
+        worker.execute(task)
+    }
+
+    /** Wakes a start that is waiting for a network, for the server or for the keystore. */
+    private val startupWake = WakeSignal(SystemClock::elapsedRealtime)
+
+    private val waitLock = Any()
+
+    /**
+     * Every command that replaces or cancels the work in hand takes a new number here. The work
+     * compares its own number with the current one to find out that it is no longer wanted, and is
+     * woken in case it was waiting. What the replaced work was waiting for no longer applies.
+     */
+    private fun nextGeneration(): Int {
+        val gen = synchronized(waitLock) {
+            val next = commandGeneration.incrementAndGet()
+            inCharge = Command(next, lastStartId)
+            _startupWait.value = null
+            next
+        }
+        startupWake.wake()
+        return gen
+    }
+
+    /**
+     * Says what the start numbered [gen] is waiting for, or with null that it waits no longer.
+     * Does nothing once that start has been replaced: the state then belongs to its successor.
+     *
+     * @return false when the start has been replaced
+     */
+    private fun setStartupWait(gen: Int, wait: StartupWait?): Boolean {
+        val changed = synchronized(waitLock) {
+            if (commandGeneration.get() != gen) return false
+            val before = _startupWait.value
+            _startupWait.value = wait
+            before != wait
+        }
+        // The tile and the widget show the wait, and a tap on them cancels it.
+        if (changed) NothingTileService.requestTileUpdate(applicationContext)
+        return true
+    }
+
     @Volatile
     private var vpnInterface: ParcelFileDescriptor? = null
 
@@ -123,11 +203,12 @@ class XrayVpnService : VpnService() {
     private var usageLastFlush = 0L
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         if (intent?.action == ACTION_DISCONNECT) {
             appendLog("Disconnect requested by user")
             notifState = NState.Idle
             getSystemService(NotificationManager::class.java)?.cancel(ERROR_NOTIFICATION_ID)
-            val gen = commandGeneration.incrementAndGet()
+            val gen = nextGeneration()
             clearLastError()
             setConnectStage(0)
             _isServiceRunning.value = false
@@ -139,11 +220,17 @@ class XrayVpnService : VpnService() {
         }
 
         val isExplicitConnect = intent?.action == ACTION_CONNECT
-        val fallbackSnapshot: ActiveTunnelSnapshot? = if (!isExplicitConnect) {
-            VpnPreferencesStore(applicationContext).loadActiveTunnelSnapshot()
+        // Nobody in the app asked for this start. Android did (Always-on VPN, or bringing the
+        // service back after it was killed), or the phone has just started. Nobody is there to
+        // read an error either, so such a start keeps trying instead of giving up: see LiveCheck.
+        val unattended = !isExplicitConnect || intent.getBooleanExtra(EXTRA_UNATTENDED, false)
+        val saved: SavedTunnel? = if (!isExplicitConnect) {
+            VpnPreferencesStore(applicationContext).savedTunnel()
         } else {
             null
         }
+        if (saved is SavedTunnel.Locked) return startOnceUnlocked(saved)
+        val fallbackSnapshot: ActiveTunnelSnapshot? = (saved as? SavedTunnel.Ready)?.snapshot
 
         val country = intent?.getStringExtra(EXTRA_SERVER_COUNTRY)
             ?: fallbackSnapshot?.country
@@ -196,17 +283,15 @@ class XrayVpnService : VpnService() {
 
         val rootModeOn = VpnPreferencesStore(applicationContext).loadSettings().rootMode
         if (tunMode && !rootModeOn && prepare(this) != null) {
-            fail("VPN permission denied")
-            stopSelf()
+            refuse(startId, country, "VPN permission denied")
             return START_NOT_STICKY
         }
         if (host.isBlank() || xrayJson.isBlank()) {
-            fail("Server has no usable config")
-            stopSelf()
+            refuse(startId, country, if (saved is SavedTunnel.Unreadable) MSG_SAVED_UNREADABLE else "Server has no usable config")
             return START_NOT_STICKY
         }
 
-        val gen = commandGeneration.incrementAndGet()
+        val gen = nextGeneration()
         clearLastError()
         setConnectStage(1)
         _isServiceRunning.value = false
@@ -218,39 +303,174 @@ class XrayVpnService : VpnService() {
 
         val subtitle = if (tunMode) "$protocol · $host" else "Proxy 127.0.0.1:10808 · $host"
         if (!ensureForeground(country, subtitle)) {
-            stopSelf()
+            stopUnlessStartedAgain(gen)
             return START_NOT_STICKY
         }
+        // From here until it has connected or ended, a start nobody is watching shows as on its
+        // way: on the tile, on the widget and in the app, where a tap then cancels it. Without
+        // this they would show the VPN as off during the first check, and a tap would start a
+        // second, one-check connection in place of the one that keeps trying.
+        if (unattended) setStartupWait(gen, StartupWait.STARTING)
 
         try {
             worker.execute {
-                startTunnelInternal(
-                    gen = gen,
-                    country = country,
-                    host = host,
-                    port = port,
-                    protocol = protocol,
-                    xrayJson = xrayJson,
-                    tunMode = tunMode,
-                    enableIpv6 = enableIpv6,
-                    dnsMode = dnsMode,
-                    routingMode = routingMode,
-                    perAppProxyEnabled = perAppProxyEnabled,
-                    bypassSelectedApps = bypassSelectedApps,
-                    selectedAppPackages = selectedAppPackages,
-                    netShieldEnabled = netShieldEnabled,
-                    blockAdultContent = blockAdultContent,
-                    splitExcludeIps = splitExcludeIps,
-                    splitIncludeIps = splitIncludeIps
-                )
+                try {
+                    startTunnelInternal(
+                        gen = gen,
+                        country = country,
+                        host = host,
+                        port = port,
+                        protocol = protocol,
+                        xrayJson = xrayJson,
+                        tunMode = tunMode,
+                        enableIpv6 = enableIpv6,
+                        dnsMode = dnsMode,
+                        routingMode = routingMode,
+                        perAppProxyEnabled = perAppProxyEnabled,
+                        bypassSelectedApps = bypassSelectedApps,
+                        selectedAppPackages = selectedAppPackages,
+                        netShieldEnabled = netShieldEnabled,
+                        blockAdultContent = blockAdultContent,
+                        splitExcludeIps = splitExcludeIps,
+                        splitIncludeIps = splitIncludeIps,
+                        unattended = unattended
+                    )
+                } finally {
+                    if (unattended) setStartupWait(gen, null)
+                }
             }
         } catch (e: Exception) {
             fail("Couldn't schedule VPN worker: ${e.message}")
-            stopSelf()
+            stopUnlessStartedAgain(gen)
             return START_NOT_STICKY
         }
 
         return START_STICKY
+    }
+
+    /**
+     * Android started the VPN, and the saved connection is encrypted with a key the keystore is
+     * not handing over yet. Right after the phone starts that can take a moment. Shows that the
+     * VPN is on its way and connects as soon as the key is there.
+     */
+    private fun startOnceUnlocked(locked: SavedTunnel.Locked): Int {
+        val gen = nextGeneration()
+        clearLastError()
+        setConnectStage(1)
+        _isServiceRunning.value = false
+        _trafficSnapshot.value = TunnelTrafficSnapshot()
+        appendLog("The saved connection is encrypted and Android's keystore is not ready yet. Waiting for it.")
+        if (!ensureForeground(locked.country, StartupWait.KEYSTORE.notice)) {
+            stopUnlessStartedAgain(gen)
+            return START_NOT_STICKY
+        }
+        setStartupWait(gen, StartupWait.KEYSTORE)
+        try {
+            worker.execute {
+                try {
+                    val snapshot = awaitSavedTunnel(gen) ?: return@execute
+                    val rootModeOn = VpnPreferencesStore(applicationContext).loadSettings().rootMode
+                    if (snapshot.tunMode && !rootModeOn && prepare(this) != null) {
+                        giveUp(gen, "VPN permission denied")
+                        return@execute
+                    }
+                    notifSubtitle = if (snapshot.tunMode) {
+                        "${snapshot.protocol} · ${snapshot.host}"
+                    } else {
+                        "Proxy 127.0.0.1:${XrayConfigHardening.SOCKS_PORT} · ${snapshot.host}"
+                    }
+                    postForegroundNotification()
+                    startTunnelInternal(
+                        gen = gen,
+                        country = snapshot.country,
+                        host = snapshot.host,
+                        port = snapshot.port,
+                        protocol = snapshot.protocol,
+                        xrayJson = snapshot.xrayJson,
+                        tunMode = snapshot.tunMode,
+                        enableIpv6 = snapshot.enableIpv6,
+                        dnsMode = snapshot.dnsMode,
+                        routingMode = snapshot.routingMode,
+                        perAppProxyEnabled = snapshot.perAppProxyEnabled,
+                        bypassSelectedApps = snapshot.bypassSelectedApps,
+                        selectedAppPackages = snapshot.selectedAppPackages,
+                        netShieldEnabled = snapshot.netShieldEnabled,
+                        blockAdultContent = snapshot.blockAdultContent,
+                        splitExcludeIps = snapshot.splitExcludeIps,
+                        splitIncludeIps = snapshot.splitIncludeIps,
+                        unattended = true
+                    )
+                } finally {
+                    setStartupWait(gen, null)
+                }
+            }
+        } catch (e: Exception) {
+            fail("Couldn't schedule VPN worker: ${e.message}")
+            stopUnlessStartedAgain(gen)
+            return START_NOT_STICKY
+        }
+        return START_STICKY
+    }
+
+    /**
+     * Asks the keystore for the key again, at growing intervals, until the saved connection opens.
+     *
+     * @return the saved connection, or null when this start was replaced or the connection turned
+     * out to be gone for good (and the service was stopped with a message saying so)
+     */
+    private fun awaitSavedTunnel(gen: Int): ActiveTunnelSnapshot? {
+        val store = VpnPreferencesStore(applicationContext)
+        val saved = SavedTunnelWait(
+            read = { askAgain -> store.savedTunnel(askAgain) },
+            replaced = { commandGeneration.get() != gen },
+            waiter = startupWake
+        ).untilReadable() ?: return null
+        if (saved is SavedTunnel.Ready) {
+            appendLog("Android's keystore is ready")
+            // Still on its way: the tunnel comes next. Whoever called clears this at the end.
+            setStartupWait(gen, StartupWait.STARTING)
+            return saved.snapshot
+        }
+        giveUp(gen, if (saved is SavedTunnel.None) "Server has no usable config" else MSG_SAVED_UNREADABLE)
+        return null
+    }
+
+    /**
+     * Turns a start away before it has begun, with [message] as the reason.
+     *
+     * A start that was asked for with startForegroundService has to show the service's
+     * notification before the service may stop. Android crashes the app otherwise. So the
+     * notification is put up for the moment it takes to remove it again.
+     */
+    private fun refuse(startId: Int, country: String, message: String) {
+        try {
+            createNotificationChannel()
+            if (notifState == NState.Idle) {
+                notifCountry = country
+                notifState = NState.Connecting
+            }
+            startForeground(NOTIFICATION_ID, buildForegroundNotification())
+        } catch (_: Exception) {
+            // It could not be shown. The start is turned away all the same.
+        }
+        fail(message)
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Exception) {
+        }
+        stopSelfResult(startId)
+    }
+
+    /** Ends a start that cannot go on, unless it has already been replaced by another. */
+    private fun giveUp(gen: Int, message: String) {
+        if (commandGeneration.get() != gen) return
+        fail(message)
+        teardownActiveResources()
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Exception) {
+        }
+        stopUnlessStartedAgain(gen)
     }
 
     private fun startTunnelInternal(
@@ -270,7 +490,8 @@ class XrayVpnService : VpnService() {
         netShieldEnabled: Boolean = false,
         blockAdultContent: Boolean = false,
         splitExcludeIps: List<String> = emptyList(),
-        splitIncludeIps: List<String> = emptyList()
+        splitIncludeIps: List<String> = emptyList(),
+        unattended: Boolean = false
     ) {
         if (commandGeneration.get() != gen) return
         teardownActiveResources()
@@ -292,7 +513,7 @@ class XrayVpnService : VpnService() {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                 } catch (_: Exception) {
                 }
-                stopSelf()
+                stopUnlessStartedAgain(gen)
                 return
             }
 
@@ -383,19 +604,27 @@ class XrayVpnService : VpnService() {
             }
 
             setConnectStage(3)
-            val verifiedDelay = verifyLiveTunnelDelay(core)
+            // Someone who connects from the app gets one check and, if it fails, a message to act
+            // on. A start nobody is watching keeps the tunnel up and keeps checking.
+            val verifiedDelay = if (unattended) verifyUntilLive(gen, core) else verifyLiveTunnelDelay(core)
             if (commandGeneration.get() != gen) {
                 teardownActiveResources()
                 return
             }
             if (verifiedDelay <= 0L || !core.isRunning) {
-                fail(if (hasInternet(applicationContext)) "$host:$port unreachable" else MSG_NO_INTERNET)
+                fail(
+                    when {
+                        unattended -> "The VPN engine stopped before $host:$port answered"
+                        hasInternet(applicationContext) -> "$host:$port unreachable"
+                        else -> MSG_NO_INTERNET
+                    }
+                )
                 teardownActiveResources()
                 try {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                 } catch (_: Exception) {
                 }
-                stopSelf()
+                stopUnlessStartedAgain(gen)
                 return
             }
             appendLog("Tunnel verified live HTTP 204 probe (${verifiedDelay} ms)")
@@ -455,7 +684,7 @@ class XrayVpnService : VpnService() {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                 } catch (_: Exception) {
                 }
-                stopSelf()
+                stopUnlessStartedAgain(gen)
             }
         }
     }
@@ -505,7 +734,7 @@ class XrayVpnService : VpnService() {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                 } catch (_: Exception) {
                 }
-                stopSelf()
+                stopUnlessStartedAgain(gen)
             }
         }
     }
@@ -644,7 +873,7 @@ class XrayVpnService : VpnService() {
                     ?: error("the reserve server's configuration is not valid")
                 dao.clearSelection()
                 dao.updateServer(chosen.copy(isSelected = true))
-                val nextGen = commandGeneration.incrementAndGet()
+                val nextGen = nextGeneration()
                 appendLog("Smart failover -> ${chosen.countryName} (${chosen.host}:${chosen.port}) [$reason]")
                 _serviceNotice.value = "Switched to ${chosen.countryName} ($reason)"
 
@@ -726,17 +955,71 @@ class XrayVpnService : VpnService() {
         }
     }
 
+    /**
+     * For a start nobody is watching: checks the tunnel until it answers. Waits while the phone
+     * has no network, and tries again at growing intervals while the server does not answer.
+     *
+     * @return how long the check that succeeded took, or 0 when this start was replaced or the
+     * engine stopped
+     */
+    private fun verifyUntilLive(gen: Int, core: CoreController): Long {
+        val arrivals = NetworkArrival(getSystemService(ConnectivityManager::class.java)) { startupWake.wake() }
+        arrivals.start()
+        try {
+            return LiveCheck(
+                hasNetwork = { hasInternet(applicationContext) },
+                probe = { verifyLiveTunnelDelay(core) },
+                coreRunning = { core.isRunning },
+                replaced = { commandGeneration.get() != gen },
+                waiter = startupWake,
+                onWait = { wait, failures, millis -> showStartupWait(gen, wait, failures, millis) },
+                needsSignIn = { needsSignIn(applicationContext) }
+            ).untilLive()
+        } finally {
+            // What it was waiting for stays shown until the start as a whole is over, which is a
+            // moment later. Cleared here, the tile would show the VPN as off in between.
+            arrivals.stop()
+        }
+    }
+
+    private fun showStartupWait(gen: Int, wait: StartupWait, failures: Int, millis: Long) {
+        val changed = _startupWait.value != wait
+        if (!setStartupWait(gen, wait)) return
+        if (changed) {
+            notifSubtitle = wait.notice
+            if (notifState == NState.Connecting) postForegroundNotification()
+        }
+        when (wait) {
+            StartupWait.NETWORK -> if (changed) appendLog("No network yet. Waiting for one before checking the tunnel.")
+            StartupWait.SERVER -> appendLog("Check $failures got no answer. Trying again in ${millis / 1000} s at the latest.")
+            StartupWait.SIGN_IN -> if (changed) {
+                appendLog("The check got no answer, and Android says this network wants a sign-in first. Trying again after that.")
+            }
+            StartupWait.KEYSTORE, StartupWait.STARTING -> Unit
+        }
+    }
+
+    /**
+     * Takes the tunnel down on the worker, after whatever the worker is doing now.
+     *
+     * Only while no newer command has taken over. The worker can be busy for many seconds, in a
+     * check that cannot be interrupted, and a new connection may be asked for in that time. This
+     * cleanup then belongs to a command that is no longer the last word: taking the notification
+     * away and stopping the service would end the new connection before it began. Nothing is left
+     * behind by skipping it, because a newer start takes down what was there before it builds its
+     * own tunnel, and a newer stop brings its own cleanup.
+     */
     private fun enqueueCleanup(expectedGen: Int, stopServiceAfter: Boolean) {
         try {
             worker.execute {
-                if (commandGeneration.get() == expectedGen || stopServiceAfter) {
+                if (commandGeneration.get() == expectedGen) {
                     teardownActiveResources()
                     try {
                         stopForeground(STOP_FOREGROUND_REMOVE)
                     } catch (_: Exception) {
                     }
                     if (stopServiceAfter) {
-                        stopSelf()
+                        stopUnlessStartedAgain(expectedGen)
                     }
                 }
             }
@@ -746,7 +1029,7 @@ class XrayVpnService : VpnService() {
                 stopForeground(STOP_FOREGROUND_REMOVE)
             } catch (_: Exception) {
             }
-            if (stopServiceAfter) stopSelf()
+            if (stopServiceAfter) stopUnlessStartedAgain(expectedGen)
         }
     }
 
@@ -955,6 +1238,7 @@ class XrayVpnService : VpnService() {
         if (BuildConfig.DEBUG) Log.e(TAG, message)
         appendLog("ERROR: $message")
         setConnectStage(0)
+        synchronized(waitLock) { _startupWait.value = null }
         _isServiceRunning.value = false
         _trafficSnapshot.value = TunnelTrafficSnapshot()
         _lastError.value = message
@@ -965,7 +1249,7 @@ class XrayVpnService : VpnService() {
 
     override fun onRevoke() {
         appendLog("VPN permission revoked by Android OS")
-        val gen = commandGeneration.incrementAndGet()
+        val gen = nextGeneration()
         setConnectStage(0)
         _isServiceRunning.value = false
         _trafficSnapshot.value = TunnelTrafficSnapshot()
@@ -981,7 +1265,7 @@ class XrayVpnService : VpnService() {
         if (liveInstance?.get() === this) liveInstance = null
         _androidReport.value = null
         notifState = NState.Idle
-        val gen = commandGeneration.incrementAndGet()
+        val gen = nextGeneration()
         setConnectStage(0)
         _isServiceRunning.value = false
         _trafficSnapshot.value = TunnelTrafficSnapshot()
@@ -1162,7 +1446,7 @@ class XrayVpnService : VpnService() {
             Log.w(TAG, "Xray core reported shutdown")
             appendLog("Xray core reported shutdown")
             if (commandGeneration.get() == generation) {
-                val expectedGen = commandGeneration.incrementAndGet()
+                val expectedGen = nextGeneration()
                 setConnectStage(0)
                 _isServiceRunning.value = false
                 _trafficSnapshot.value = TunnelTrafficSnapshot()
@@ -1224,6 +1508,14 @@ class XrayVpnService : VpnService() {
         const val EXTRA_BLOCK_ADULT_CONTENT = "extra_block_adult_content"
         const val EXTRA_SPLIT_EXCLUDE_IPS = "extra_split_exclude_ips"
         const val EXTRA_SPLIT_INCLUDE_IPS = "extra_split_include_ips"
+
+        /**
+         * Set on a start that no person is waiting for, such as the one at boot. Such a start
+         * keeps trying until it connects. Starts by Android itself count as this without it.
+         */
+        const val EXTRA_UNATTENDED = "extra_unattended"
+        private const val MSG_SAVED_UNREADABLE =
+            "The saved connection could not be opened. Open the app and connect again."
         private const val USAGE_FLUSH_MILLIS = 10_000L
         private const val CHANNEL_ID = "v2ray_vpn_tunnel_channel"
         private const val NOTIFICATION_ID = 2048
@@ -1248,6 +1540,16 @@ class XrayVpnService : VpnService() {
         val trafficSnapshot: StateFlow<TunnelTrafficSnapshot> = _trafficSnapshot.asStateFlow()
         private val _logs = MutableStateFlow<List<String>>(emptyList())
         val logs: StateFlow<List<String>> = _logs.asStateFlow()
+
+        private val _startupWait = MutableStateFlow<StartupWait?>(null)
+
+        /**
+         * Set for as long as a start nobody is watching is under way and has not connected, with
+         * what it is doing or waiting for. While it checks the connection, or waits for a network
+         * or for the server, the tunnel is up and nothing passes through it yet. While it waits
+         * for the keystore there is no tunnel yet. Null otherwise.
+         */
+        val startupWait: StateFlow<StartupWait?> = _startupWait.asStateFlow()
 
         private val _tunnelUnencrypted = MutableStateFlow(false)
 

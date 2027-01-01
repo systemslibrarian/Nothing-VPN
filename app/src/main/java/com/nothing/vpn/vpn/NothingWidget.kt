@@ -66,10 +66,19 @@ class NothingWidget : AppWidgetProvider() {
                 .getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 0)
             val compact = heightDp in 1..64
             val running = TunnelControl.isRunning()
+            // A start by Android that is still waiting to connect. A tap then cancels it.
+            val waiting = if (running) null else XrayVpnService.startupWait.value
             val snapshot = VpnPreferencesStore(ctx).loadActiveTunnelSnapshot()
 
-            val title = ctx.getString(if (running) R.string.widget_title_on else R.string.widget_title_off)
-            val sub = snapshot?.country?.takeIf { it.isNotBlank() }
+            val title = ctx.getString(
+                when {
+                    running -> R.string.widget_title_on
+                    waiting != null -> R.string.widget_title_connecting
+                    else -> R.string.widget_title_off
+                }
+            )
+            val sub = waiting?.notice
+                ?: snapshot?.country?.takeIf { it.isNotBlank() }
                 ?: if (snapshot != null) snapshot.host else ctx.getString(R.string.widget_sub_choose_server)
 
             val views = RemoteViews(ctx.packageName, R.layout.widget_nothing)
@@ -79,7 +88,7 @@ class NothingWidget : AppWidgetProvider() {
             views.setInt(R.id.widget_power, "setColorFilter", if (running) GREEN else WHITE)
 
             views.setOnClickPendingIntent(R.id.widget_root, openApp(ctx, 0))
-            val needsApp = !running && TunnelControl.needsApp(ctx, snapshot)
+            val needsApp = !running && waiting == null && TunnelControl.needsApp(ctx, snapshot)
             views.setOnClickPendingIntent(
                 R.id.widget_power,
                 if (needsApp) openApp(ctx, 1) else PendingIntent.getBroadcast(
@@ -100,7 +109,7 @@ class NothingWidget : AppWidgetProvider() {
 
         private fun toggle(ctx: Context) {
             runCatching {
-                if (TunnelControl.isRunning()) {
+                if (TunnelControl.isRunning() || TunnelControl.isWaiting()) {
                     TunnelControl.disconnect(ctx)
                 } else {
                     val snapshot = VpnPreferencesStore(ctx).loadActiveTunnelSnapshot()

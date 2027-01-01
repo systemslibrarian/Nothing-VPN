@@ -1,10 +1,13 @@
 package com.nothing.vpn
 
 import android.content.Context
+import android.content.Intent
 import androidx.test.core.app.ApplicationProvider
 import com.nothing.vpn.data.ActiveTunnelSnapshot
 import com.nothing.vpn.data.AppSettingsState
 import com.nothing.vpn.data.KeyProtection
+import com.nothing.vpn.data.Removal
+import com.nothing.vpn.data.SavedTunnel
 import com.nothing.vpn.data.ServerEntity
 import com.nothing.vpn.data.StorageCipher
 import com.nothing.vpn.data.StorageState
@@ -12,13 +15,17 @@ import com.nothing.vpn.data.SubscriptionCache
 import com.nothing.vpn.data.SubscriptionEntity
 import com.nothing.vpn.data.VpnDatabase
 import com.nothing.vpn.data.VpnPreferencesStore
+import com.nothing.vpn.vpn.StartupWait
 import com.nothing.vpn.vpn.V2RayParserAndFetcher
+import com.nothing.vpn.vpn.XrayVpnService
 import java.io.File
+import java.time.Duration
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -27,8 +34,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowSystemClock
 
 /**
  * Saved servers, subscriptions, the running tunnel's configuration and downloaded server lists:
@@ -43,12 +53,21 @@ class SealedStorageTest {
     private val keyFile = File(context.noBackupFilesDir, "sealed-storage-test.key")
     private val databaseName = "sealed-storage-test.db"
     private val keystore = FakeKeystore()
+
+    /** Milliseconds since the phone started. */
     private var now = 0L
+
+    /** How often the phone has been started, as Android counts it. */
+    private var boots = 1
     private val opened = mutableListOf<VpnDatabase>()
+
+    /** Where the cipher notes during which start of the phone the key was first out of reach. */
+    private val note = File(context.noBackupFilesDir, "sealed-storage-test.key" + StorageCipher.OUT_OF_REACH_SUFFIX)
 
     /** A start of the app: a new cipher over the same key file, used by every store. */
     private fun start(keystore: FakeKeystore = this.keystore): StorageCipher =
-        StorageCipher(keyFile, keystore, clock = { now }, pause = { }).also { StorageCipher.replaceForTest(it) }
+        StorageCipher(keyFile, keystore, clock = { now }, pause = { }, bootCount = { boots })
+            .also { StorageCipher.replaceForTest(it) }
 
     private fun open(cipher: StorageCipher): VpnDatabase = VpnDatabase.build(context, databaseName, cipher).also { opened += it }
 
@@ -71,6 +90,7 @@ class SealedStorageTest {
         closeAll()
         context.deleteDatabase(databaseName)
         keyFile.delete()
+        note.delete()
         settingsFile().edit().clear().commit()
         cacheFiles().forEach { it.delete() }
     }
@@ -80,6 +100,7 @@ class SealedStorageTest {
         closeAll()
         context.deleteDatabase(databaseName)
         keyFile.delete()
+        note.delete()
         settingsFile().edit().clear().commit()
         cacheFiles().forEach { it.delete() }
         StorageCipher.replaceForTest(null)
@@ -349,7 +370,7 @@ class SealedStorageTest {
         assertNull(SubscriptionCache.read(context, SUB_URL))
 
         val report = withTimeout(10_000) { db.protection().report.first { it.unreadableServers == 3 && it.unreadableSubscriptions == 1 } }
-        assertEquals(StorageState.KEY_UNREADABLE, report.state)
+        assertEquals(StorageState.KEY_LOST, report.state)
         assertEquals(4, report.unreadable)
         assertEquals("nothing was deleted", 3, db.storedDao().getAllServersOnce().size)
         assertEquals(1, cacheFiles().size)
@@ -359,7 +380,7 @@ class SealedStorageTest {
         assertEquals(listOf("added-later.example.org"), dao.getAllServersOnce().map { it.host })
 
         // The user gives the old ones up.
-        assertEquals(4, db.protection().removeUnreadable())
+        assertEquals(Removal.Done(4, StorageState.ENCRYPTED), db.protection().removeUnreadable())
         assertEquals(StorageState.ENCRYPTED, cipher.state())
         assertEquals(listOf("added-later.example.org"), dao.getAllServersOnce().map { it.host })
         assertEquals(1, db.storedDao().getAllServersOnce().size)
@@ -386,7 +407,7 @@ class SealedStorageTest {
         assertEquals(KeyProtection.SECURE_HARDWARE, report.protection)
         assertEquals(2, db.storedDao().getAllServersOnce().size)
 
-        assertEquals(1, db.protection().removeUnreadable())
+        assertEquals(Removal.Done(1, StorageState.ENCRYPTED), db.protection().removeUnreadable())
         assertEquals(listOf(vless.host), db.storedDao().getAllServersOnce().map { it.host })
     }
 
@@ -399,8 +420,119 @@ class SealedStorageTest {
         val db = open(start())
         // Nothing has read the servers or the subscriptions in this run.
         val report = withTimeout(10_000) { db.protection().report.first { it.unreadableServers == 3 && it.unreadableSubscriptions == 1 } }
-        assertEquals(StorageState.KEY_UNREADABLE, report.state)
+        assertEquals(StorageState.KEY_LOST, report.state)
         assertEquals(4, report.unreadable)
+    }
+
+    @Test
+    fun `while the key may still come back nothing is removed, and once it is back nothing is missing`() = runBlocking {
+        useTheApp(open(start()))
+        closeAll()
+        val keyBefore = keyFile.readBytes()
+        val keystoreKey = keystore.key!!.copyOf()
+
+        // The keystore is busy, as it can be for a while after the phone starts.
+        keystore.failuresLeft = 1_000_000
+        val cipher = start()
+        val db = open(cipher)
+        val dao = db.vpnDao()
+        val report = withTimeout(10_000) { db.protection().report.first { it.unreadable == 4 } }
+        assertEquals(StorageState.KEY_UNREADABLE, report.state)
+        assertFalse("nothing says a restart was tried", report.restartDidNotHelp)
+
+        // A server added meanwhile is stored as it is.
+        dao.insertServer(trojan.copy(host = "added-meanwhile.example.org"))
+
+        // Whatever a screen offered: asking to remove what cannot be opened is refused...
+        assertEquals(Removal.Kept, db.protection().removeUnreadable())
+        // ...and the two stores beside the database refuse by themselves as well.
+        VpnPreferencesStore(context).dropUnreadable()
+        assertEquals(0, SubscriptionCache.dropUnreadable(context))
+
+        assertEquals("every server is still stored", 4, db.storedDao().getAllServersOnce().size)
+        assertEquals(1, db.storedDao().getSubscriptionsOnce().size)
+        assertEquals("the downloaded list is still there", 1, cacheFiles().size)
+        flushSettings()
+        assertTrue("so is the saved connection", settingsFile().contains("snap_xray_json"))
+        assertTrue(settingsFile().contains("active_sub_url"))
+        assertArrayEquals("the key file is untouched", keyBefore, keyFile.readBytes())
+        assertArrayEquals("and the keystore's key was not deleted", keystoreKey, keystore.key)
+        assertEquals(StorageState.KEY_UNREADABLE, cipher.state())
+
+        // The keystore comes round, and everything is where it was.
+        keystore.failuresLeft = 0
+        assertEquals(StorageState.ENCRYPTED, db.protection().retryKey())
+        assertEquals(
+            setOf(trojan.host, vless.host, socks.host, "added-meanwhile.example.org"),
+            dao.getAllServersOnce().map { it.host }.toSet()
+        )
+        assertNotNull(dao.getSubscriptionByUrl(SUB_URL))
+        assertEquals(snapshot, VpnPreferencesStore(context).loadActiveTunnelSnapshot())
+        assertEquals(downloadedList, SubscriptionCache.read(context, SUB_URL))
+        assertTrue(
+            "what was added while the key was away is encrypted now",
+            db.storedDao().getAllServersOnce().first { it.host == "added-meanwhile.example.org" }
+                .uuidOrPassword.startsWith("nvpn:sealed:v1:")
+        )
+        val after = withTimeout(10_000) { db.protection().report.first { it.state == StorageState.ENCRYPTED } }
+        assertEquals(0, after.unreadable)
+    }
+
+    @Test
+    fun `when a restart of the phone did not bring the key back, the user can give up what it protects`() = runBlocking {
+        useTheApp(open(start()))
+        closeAll()
+
+        boots = 3
+        keystore.failuresLeft = 1_000_000
+        val first = open(start())
+        assertFalse(withTimeout(10_000) { first.protection().report.first { it.unreadable == 4 } }.restartDidNotHelp)
+        closeAll()
+
+        // The phone is restarted. Ten minutes later the keystore still does not answer.
+        boots = 4
+        now = 10 * 60_000L
+        val cipher = start()
+        val db = open(cipher)
+        val dao = db.vpnDao()
+        val report = withTimeout(10_000) { db.protection().report.first { it.unreadable == 4 } }
+        assertEquals(StorageState.KEY_UNREADABLE, report.state)
+        assertTrue(report.restartDidNotHelp)
+        dao.insertServer(trojan.copy(host = "added-later.example.org"))
+
+        // The keystore still fails, so no new key can be made either, and the answer says so.
+        assertEquals(Removal.Done(4, StorageState.KEYSTORE_UNAVAILABLE), db.protection().removeUnreadable())
+        assertEquals(listOf("added-later.example.org"), dao.getAllServersOnce().map { it.host })
+        assertEquals(1, db.storedDao().getAllServersOnce().size)
+        assertTrue(db.storedDao().getSubscriptionsOnce().isEmpty())
+        assertTrue(cacheFiles().isEmpty())
+        assertFalse(settingsFile().contains("snap_xray_json"))
+        assertFalse("the key that did not come back is given up", keyFile.exists())
+        val after = withTimeout(10_000) { db.protection().report.first { it.unreadable == 0 } }
+        assertEquals(StorageState.KEYSTORE_UNAVAILABLE, after.state)
+    }
+
+    @Test
+    fun `a key that is back when the user goes to remove everything saves all of it`() = runBlocking {
+        useTheApp(open(start()))
+        closeAll()
+
+        boots = 3
+        keystore.failuresLeft = 1_000_000
+        assertEquals(StorageState.KEY_UNREADABLE, start().state())
+        boots = 4
+        now = 10 * 60_000L
+        val db = open(start())
+        assertTrue(withTimeout(10_000) { db.protection().report.first { it.unreadable == 4 } }.restartDidNotHelp)
+
+        // The screen offers to remove them. Before the user has confirmed, the keystore answers
+        // again. The keystore is asked afresh before anything is deleted, so nothing is.
+        keystore.failuresLeft = 0
+        assertEquals(Removal.Done(0, StorageState.ENCRYPTED), db.protection().removeUnreadable())
+        assertEquals(3, db.vpnDao().getAllServersOnce().size)
+        assertNotNull(db.vpnDao().getSubscriptionByUrl(SUB_URL))
+        assertEquals(snapshot, VpnPreferencesStore(context).loadActiveTunnelSnapshot())
+        assertEquals(downloadedList, SubscriptionCache.read(context, SUB_URL))
     }
 
     @Test
@@ -482,6 +614,167 @@ class SealedStorageTest {
         settings.dropUnreadable()
         assertFalse(settingsFile().contains("snap_xray_json"))
         assertFalse(settingsFile().contains("snap_host"))
+    }
+
+    @Test
+    fun `a saved connection that is locked for the moment is told apart from one that is gone`() {
+        start()
+        assertEquals("nothing has connected yet", SavedTunnel.None, VpnPreferencesStore(context).savedTunnel())
+
+        VpnPreferencesStore(context).saveActiveTunnelSnapshot(snapshot)
+        assertEquals(SavedTunnel.Ready(snapshot), VpnPreferencesStore(context).savedTunnel())
+
+        // The phone starts again and the keystore is busy.
+        keystore.failuresLeft = 1_000
+        start()
+        val settings = VpnPreferencesStore(context)
+        assertEquals(
+            "the server's name is not encrypted, so the wait can be shown with it",
+            SavedTunnel.Locked("Netherlands"),
+            settings.savedTunnel()
+        )
+        assertEquals("asking again does not help while it is busy", SavedTunnel.Locked("Netherlands"), settings.savedTunnel(askAgain = true))
+
+        // The keystore is back. Without being asked again it is left alone for a minute...
+        keystore.failuresLeft = 0
+        assertEquals(SavedTunnel.Locked("Netherlands"), settings.savedTunnel())
+        // ...but a VPN that Android started cannot wait that long, and asks at once.
+        assertEquals(SavedTunnel.Ready(snapshot), settings.savedTunnel(askAgain = true))
+
+        // The key is gone for good: waiting would never end.
+        keystore.key = null
+        start()
+        assertEquals(SavedTunnel.Unreadable, VpnPreferencesStore(context).savedTunnel())
+        assertEquals(SavedTunnel.Unreadable, VpnPreferencesStore(context).savedTunnel(askAgain = true))
+        assertTrue("looking does not delete it", settingsFile().contains("snap_xray_json"))
+    }
+
+    /** A start by Android itself: no action, nothing but the service's name. */
+    private fun startedByAndroid() = Intent(context, XrayVpnService::class.java)
+
+    private fun disconnect() = Intent(context, XrayVpnService::class.java).setAction(XrayVpnService.ACTION_DISCONNECT)
+
+    /**
+     * Waits until [condition] holds. The service measures its pauses on Android's clock, which
+     * stands still in these tests unless it is moved, so it is moved along with the real one.
+     */
+    private fun waitUntil(what: String, condition: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + 15_000
+        while (!condition()) {
+            assertTrue("timed out waiting until $what", System.currentTimeMillis() < deadline)
+            Thread.sleep(20)
+            ShadowSystemClock.advanceBy(Duration.ofMillis(20))
+        }
+    }
+
+    @Test
+    fun `a VPN that Android starts while the keystore is busy waits for it instead of giving up`() {
+        start()
+        VpnPreferencesStore(context).saveActiveTunnelSnapshot(snapshot.copy(tunMode = false))
+        XrayVpnService.clearLastError()
+        XrayVpnService.clearLogs()
+
+        // The phone has just started: Android starts the VPN, and the keystore is not ready.
+        keystore.failuresLeft = 1_000
+        start()
+        val service = Robolectric.buildService(XrayVpnService::class.java, startedByAndroid()).create()
+        try {
+            service.startCommand(0, 1)
+
+            assertNull("no error, and so no stopped VPN", XrayVpnService.lastError.value)
+            assertEquals(StartupWait.KEYSTORE, XrayVpnService.startupWait.value)
+            assertTrue("it shows as connecting", XrayVpnService.connectStage.value > 0)
+
+            // It asks again by itself. Each time the keystore is asked it is tried three times, so
+            // six refusals are the look at the start and the first one after it.
+            waitUntil("the keystore was asked again") { 1_000 - keystore.failuresLeft >= 6 }
+
+            // The keystore comes round. The service notices at its next try and goes on to connect.
+            keystore.failuresLeft = 0
+            waitUntil("the service has the saved connection") {
+                XrayVpnService.logs.value.any { it.contains("Android's keystore is ready") }
+            }
+            waitUntil("it has stopped waiting for the keystore") { XrayVpnService.startupWait.value != StartupWait.KEYSTORE }
+        } finally {
+            service.get().onStartCommand(disconnect(), 0, 2)
+            service.destroy()
+            XrayVpnService.clearLastError()
+        }
+    }
+
+    @Test
+    fun `waiting for the keystore can be cancelled`() {
+        start()
+        VpnPreferencesStore(context).saveActiveTunnelSnapshot(snapshot.copy(tunMode = false))
+        XrayVpnService.clearLastError()
+
+        keystore.failuresLeft = 1_000_000
+        start()
+        val service = Robolectric.buildService(XrayVpnService::class.java, startedByAndroid()).create()
+        try {
+            service.startCommand(0, 1)
+            assertEquals(StartupWait.KEYSTORE, XrayVpnService.startupWait.value)
+
+            // Each time the keystore is asked it is tried three times. The third time it is asked,
+            // two seconds in, is followed by a pause of four seconds.
+            waitUntil("the keystore was asked a third time") { 1_000_000 - keystore.failuresLeft >= 9 }
+            val cancelledAt = System.nanoTime()
+            service.get().onStartCommand(disconnect(), 0, 2)
+
+            assertNull(XrayVpnService.startupWait.value)
+            assertEquals(0, XrayVpnService.connectStage.value)
+            assertNull("cancelling is not an error", XrayVpnService.lastError.value)
+
+            // The waiting start is told, instead of sleeping its pause out before the service stops.
+            waitUntil("the service has stopped") { shadowOf(service.get()).isStoppedBySelf }
+            val took = (System.nanoTime() - cancelledAt) / 1_000_000
+            assertTrue("stopping took $took ms: the pause was slept out", took < 2_000)
+        } finally {
+            service.destroy()
+            XrayVpnService.clearLastError()
+        }
+    }
+
+    @Test
+    fun `a VPN that Android starts says so when the saved connection is gone for good`() {
+        start()
+        VpnPreferencesStore(context).saveActiveTunnelSnapshot(snapshot)
+        XrayVpnService.clearLastError()
+
+        keystore.key = null
+        start()
+        val service = Robolectric.buildService(
+            XrayVpnService::class.java,
+            startedByAndroid().putExtra(XrayVpnService.EXTRA_TUN_MODE, false)
+        ).create()
+        try {
+            service.startCommand(0, 1)
+            assertEquals(
+                "The saved connection could not be opened. Open the app and connect again.",
+                XrayVpnService.lastError.value
+            )
+            assertNull("there is nothing to wait for", XrayVpnService.startupWait.value)
+        } finally {
+            service.destroy()
+            XrayVpnService.clearLastError()
+        }
+    }
+
+    @Test
+    fun `a connection saved by a version without encryption is ready whatever the keystore does`() {
+        settingsFile().edit()
+            .putString("snap_host", snapshot.host)
+            .putString("snap_country", snapshot.country)
+            .putInt("snap_port", snapshot.port)
+            .putString("snap_protocol", snapshot.protocol)
+            .putString("snap_xray_json", snapshot.xrayJson)
+            .commit()
+        keystore.broken = true
+        start()
+
+        val saved = VpnPreferencesStore(context).savedTunnel()
+        assertTrue(saved is SavedTunnel.Ready)
+        assertEquals(snapshot.xrayJson, (saved as SavedTunnel.Ready).snapshot.xrayJson)
     }
 
     @Test

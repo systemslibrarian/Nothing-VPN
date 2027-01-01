@@ -69,12 +69,19 @@ also encrypted by the app. The rest has the encryption Android gives the whole p
 - **Updating.** What an earlier version stored unencrypted is encrypted the first time this
   version starts, and the database is compacted so the old text is not left inside it. As with any
   file, the phone's storage may keep old blocks until it reuses them.
-- **If the key cannot be used.** The app never deletes what it cannot open. If the keystore fails
-  for a while, those servers are hidden and come back when it works again. If the key is gone for
-  good, Privacy Center says how many items cannot be opened and offers to remove them; you then add
-  those servers again. Until then, anything new you add is stored unencrypted, and is encrypted as
-  soon as a key is available. On a phone whose keystore cannot make a key at all, everything is
-  stored as earlier versions stored it, and Privacy Center says **Not encrypted**.
+- **If the key cannot be used.** The app never deletes what it cannot open, and while the key may
+  still come back it does not let anything be removed either. If the keystore does not hand the
+  key over, those servers are hidden, and Privacy Center says **Key unavailable**, counts them and
+  offers *Try again*. They come back when the keystore works again, which a restart of the phone
+  usually brings about. Privacy Center offers to remove them only when waiting would not bring
+  them back. That is when the key is gone for good (**Key lost**): Android 12 or newer reports that
+  the keystore no longer holds it, or the part of the key that is kept with the app is damaged. It
+  is when the app has a working key and these items were encrypted with a different one. And it is
+  when the keystore still does not hand the key over after the phone has been restarted and has
+  been running for five minutes. You then add those servers again. While a key is missing, anything
+  new you add is stored unencrypted, and is encrypted as soon as a key is available. On a phone
+  whose keystore cannot make a key at all, everything is stored as earlier versions stored it, and
+  Privacy Center says **Not encrypted**.
 - **Root mode** (only in builds made with `-ProotMode=true`). Xray runs as a separate program and
   reads its configuration from a file. The app deletes the file once Xray has started.
 

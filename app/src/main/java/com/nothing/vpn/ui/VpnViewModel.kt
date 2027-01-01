@@ -10,9 +10,11 @@ import androidx.lifecycle.viewModelScope
 import com.nothing.vpn.data.AppSettingsState
 import com.nothing.vpn.data.FetchingProgressState
 import com.nothing.vpn.data.FetchingStage
+import com.nothing.vpn.data.Removal
 import com.nothing.vpn.data.ServerEntity
 import com.nothing.vpn.data.ServerCategory
 import com.nothing.vpn.data.StorageReport
+import com.nothing.vpn.data.StorageState
 import com.nothing.vpn.data.categoryLabel
 import com.nothing.vpn.data.SubscriptionCache
 import com.nothing.vpn.data.SubscriptionEntity
@@ -26,6 +28,7 @@ import com.nothing.vpn.vpn.FailoverPolicy
 import com.nothing.vpn.vpn.NetworkIdentity
 import com.nothing.vpn.vpn.NothingJobScheduler
 import com.nothing.vpn.vpn.PlainHttpBlockedException
+import com.nothing.vpn.vpn.StartupWait
 import com.nothing.vpn.vpn.V2RayParserAndFetcher
 import com.nothing.vpn.vpn.XrayProbeResult
 import com.nothing.vpn.vpn.XrayVpnService
@@ -63,6 +66,14 @@ enum class VpnScreen {
 
 enum class AddServerRequest { MENU, SUBSCRIPTION, MANUAL }
 
+/**
+ * This state as the screens show it while the service says that a start nobody asked for from the
+ * app is under way ([wait] is what it is doing): connecting, at the last stage. Unchanged when
+ * there is no such start, and when the app already shows a connection or one of its own in the making.
+ */
+internal fun ConnectionTelemetryState.withStartupWait(wait: StartupWait?): ConnectionTelemetryState =
+    if (wait == null || isConnected || isConnecting) this else copy(isConnecting = true, connectingStage = 3)
+
 data class ConnectionTelemetryState(
     val isConnected: Boolean = false,
     val isConnecting: Boolean = false,
@@ -97,8 +108,22 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     private val _selectedCategory = MutableStateFlow(ServerCategory.ALL_KEY)
     val selectedCategory: StateFlow<String> = _selectedCategory.asStateFlow()
 
+    /** What the app itself has done: a connection it started, or one the service reported. */
     private val _telemetry = MutableStateFlow(ConnectionTelemetryState())
-    val telemetry: StateFlow<ConnectionTelemetryState> = _telemetry.asStateFlow()
+
+    /**
+     * What the screens show. A start by Android or at boot that has not connected yet shows as
+     * connecting for exactly as long as the service says it is under way. It is worked out from
+     * the service's own word each time, not copied once, so it can neither stay behind after
+     * that start is cancelled from the notification or the tile, nor be lost when something else
+     * in the app fails meanwhile.
+     */
+    val telemetry: StateFlow<ConnectionTelemetryState> =
+        combine(_telemetry, XrayVpnService.startupWait) { own, wait -> own.withStartupWait(wait) }
+            .stateIn(viewModelScope, SharingStarted.Eagerly, shown())
+
+    /** [telemetry] as it stands this instant, for the decisions the app takes itself. */
+    private fun shown(): ConnectionTelemetryState = _telemetry.value.withStartupWait(XrayVpnService.startupWait.value)
 
     private val _fetchingStatusMessage = MutableStateFlow("Auto configuring for you")
     val fetchingStatusMessage: StateFlow<String> = _fetchingStatusMessage.asStateFlow()
@@ -198,14 +223,16 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     /** The user gave up the saved servers that can no longer be opened. */
     fun removeUnreadableSavedServers() {
         viewModelScope.launch {
-            val removed = VpnDatabase.getInstance(getApplication<Application>()).protection().removeUnreadable()
-            showMessage(
-                when (removed) {
-                    0 -> "Done. New servers will be encrypted."
-                    1 -> "Removed 1 item that could not be opened."
-                    else -> "Removed $removed items that could not be opened."
-                }
-            )
+            val removal = VpnDatabase.getInstance(getApplication<Application>()).protection().removeUnreadable()
+            showMessage(removalMessage(removal))
+        }
+    }
+
+    /** The user asked Android's keystore for the key to the saved servers once more. */
+    fun retrySavedServersKey() {
+        viewModelScope.launch {
+            val state = VpnDatabase.getInstance(getApplication<Application>()).protection().retryKey()
+            showMessage(keyRetryMessage(state))
         }
     }
 
@@ -413,7 +440,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshRealPublicIp() {
         viewModelScope.launch {
-            val wasTunnelActive = _telemetry.value.isConnected || _telemetry.value.isConnecting
+            val wasTunnelActive = shown().let { it.isConnected || it.isConnecting }
             val proxyPort = if (_telemetry.value.isConnected && !_settings.value.tunMode) 10808 else null
             val info = fetcher.fetchDevicePublicIpInfo(socksProxyPort = proxyPort)
             val lookedUp = info !== com.nothing.vpn.vpn.PublicIpInfo.LOOKUPS_OFF
@@ -463,7 +490,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 delay(60_000L)
                 val current = _settings.value
                 if (!current.subAutoUpdate) continue
-                if (_telemetry.value.isConnecting || _currentScreen.value == VpnScreen.SPLASH_FETCHING) continue
+                if (shown().isConnecting || _currentScreen.value == VpnScreen.SPLASH_FETCHING) continue
 
                 val intervalMs = parseIntervalMillis(current.updateIntervalLabel)
                 val subs = dao.getSubscriptionsOnce()
@@ -576,7 +603,9 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleConnection() {
-        if (_telemetry.value.isConnecting) {
+        // Also while a start by Android or at boot is under way: the slider cancels it, instead
+        // of starting a second connection beside a tunnel that is already up and waiting.
+        if (shown().isConnecting) {
             connectJob?.cancel()
             connectJob = null
             _telemetry.update { it.copy(isConnecting = false, isConnected = false, connectingStage = 1) }
@@ -935,7 +964,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     dao.updateServerRank(id, index < 15, index + 1)
                 }
 
-                val busy = _telemetry.value.isConnected || _telemetry.value.isConnecting
+                val busy = shown().let { it.isConnected || it.isConnecting }
                 val current = dao.getAllServersOnce().firstOrNull { it.isSelected }
                 if (!busy && (current == null || current.id == initialSelectedId)) {
                     dao.clearSelection()
@@ -1201,6 +1230,32 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         Companion.buildExportBackupPayload(servers, fetcher)
 
     companion object {
+        /** What the banner says after the user asked to remove what cannot be opened. */
+        internal fun removalMessage(removal: Removal): String = when (removal) {
+            Removal.Kept -> "Nothing was removed. The key may still come back, and your saved servers with it."
+            is Removal.Done -> {
+                val removed = when (removal.items) {
+                    0 -> "Done."
+                    1 -> "Removed 1 item that could not be opened."
+                    else -> "Removed ${removal.items} items that could not be opened."
+                }
+                when {
+                    removal.state != StorageState.ENCRYPTED ->
+                        "$removed Android's keystore could not make a new key, so what you add is stored unencrypted."
+                    removal.items == 0 -> "$removed New servers will be encrypted."
+                    else -> removed
+                }
+            }
+        }
+
+        /** What the banner says after the user asked the keystore for the key again. */
+        internal fun keyRetryMessage(state: StorageState): String = when (state) {
+            StorageState.ENCRYPTED -> "The key is back. Your saved servers can be opened again."
+            StorageState.KEY_UNREADABLE -> "Still no key from Android's keystore. Nothing was changed."
+            StorageState.KEY_LOST -> "Android's keystore says the key is gone."
+            StorageState.KEYSTORE_UNAVAILABLE -> "Android's keystore cannot make a key on this phone."
+        }
+
         fun buildExportBackupPayload(
             servers: List<ServerEntity>,
             fetcher: V2RayParserAndFetcher = V2RayParserAndFetcher()
@@ -1361,7 +1416,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         // Switching history off also erases what was recorded: "off" should leave nothing behind.
         if (historyTurnedOff) com.nothing.vpn.data.UsageStore.clear(getApplication())
         if (lookupsChanged) refreshRealPublicIp()
-        if ((perAppChanged || routingChanged) && (_telemetry.value.isConnected || _telemetry.value.isConnecting)) {
+        if ((perAppChanged || routingChanged) && shown().let { it.isConnected || it.isConnecting }) {
             showMessage(
                 if (perAppChanged) "Reconnect to apply split tunneling"
                 else "Reconnect to apply settings"

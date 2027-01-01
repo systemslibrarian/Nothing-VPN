@@ -227,6 +227,24 @@ data class ActiveTunnelSnapshot(
     val splitIncludeIps: List<String> = emptyList()
 )
 
+/** What is saved of the last tunnel that connected, for a start nobody is watching. */
+sealed interface SavedTunnel {
+    /** Nothing is saved: no server has connected yet, or the saved connection was removed. */
+    object None : SavedTunnel
+
+    data class Ready(val snapshot: ActiveTunnelSnapshot) : SavedTunnel
+
+    /**
+     * Saved, but it is encrypted and Android's keystore is not handing over the key right now.
+     * That can pass, so it is worth asking again. [country] is the server's name, which is not
+     * encrypted.
+     */
+    data class Locked(val country: String) : SavedTunnel
+
+    /** Saved, but encrypted with a key this phone no longer has. Waiting will not bring it back. */
+    object Unreadable : SavedTunnel
+}
+
 class VpnPreferencesStore(context: Context) {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences("v2ray_vpn_prefs", Context.MODE_PRIVATE)
@@ -260,8 +278,12 @@ class VpnPreferencesStore(context: Context) {
         if (changed) editor.apply()
     }
 
-    /** Removes the secrets that are encrypted with a key that no longer exists. */
+    /**
+     * Removes the secrets that can never be opened again: those encrypted with a key that no
+     * longer exists. Removes nothing while the key is only out of reach and may come back.
+     */
     internal fun dropUnreadable() {
+        if (!cipher.unreadableIsFinal()) return
         if (unreadable("snap_xray_json", Purpose.TUNNEL_CONFIG)) clearActiveTunnelSnapshot()
         if (unreadable("active_sub_url", Purpose.ACTIVE_SUBSCRIPTION)) prefs.edit().remove("active_sub_url").apply()
     }
@@ -417,6 +439,24 @@ class VpnPreferencesStore(context: Context) {
             .putString("snap_split_exclude_ips", snapshot.splitExcludeIps.joinToString("\n"))
             .putString("snap_split_include_ips", snapshot.splitIncludeIps.joinToString("\n"))
             .apply()
+    }
+
+    /**
+     * The saved tunnel, and when it cannot be used, why not. The VPN service needs the difference:
+     * it waits for a key that may come back, and says so when it will not.
+     *
+     * @param askAgain ask the keystore for the key now, even if it was asked a moment ago
+     */
+    fun savedTunnel(askAgain: Boolean = false): SavedTunnel {
+        val stored = prefs.getString("snap_xray_json", "").orEmpty()
+        if (prefs.getString("snap_host", "").isNullOrBlank() || stored.isEmpty()) return SavedTunnel.None
+        if (askAgain && cipher.keyMayReturn()) cipher.retryNow()
+        loadActiveTunnelSnapshot()?.let { return SavedTunnel.Ready(it) }
+        return when {
+            cipher.open(Purpose.TUNNEL_CONFIG, stored) != null -> SavedTunnel.None // it opens, and is blank
+            cipher.keyMayReturn() -> SavedTunnel.Locked(prefs.getString("snap_country", "").orEmpty().ifBlank { "Server" })
+            else -> SavedTunnel.Unreadable
+        }
     }
 
     fun loadActiveTunnelSnapshot(): ActiveTunnelSnapshot? {

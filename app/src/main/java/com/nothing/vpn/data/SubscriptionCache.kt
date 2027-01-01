@@ -102,9 +102,13 @@ object SubscriptionCache {
         false
     }
 
-    /** Removes the copies that are encrypted with a key that no longer exists. */
+    /**
+     * Removes the copies that can never be opened again: those encrypted with a key that no
+     * longer exists. Removes nothing while the key is only out of reach and may come back.
+     */
     fun dropUnreadable(context: Context): Int {
         val cipher = StorageCipher.get(context)
+        if (!cipher.unreadableIsFinal()) return 0
         val files = directory(context).listFiles() ?: return 0
         var removed = 0
         for (file in files) {

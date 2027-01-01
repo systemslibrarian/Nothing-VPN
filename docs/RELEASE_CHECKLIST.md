@@ -47,7 +47,31 @@ packet capture (or the router's own) is needed for the lines marked **capture**.
 - [ ] Restart with Always-on VPN: the VPN is up before apps can connect. (It reads its saved
       configuration with nobody present, so this also checks that the key is available after a
       restart.)
-- [ ] Restart with auto-connect on and Always-on off: reconnects after unlock.
+- [ ] Restart with Always-on VPN and aeroplane mode on: the notification says *Waiting for a
+      network* and the app shows *Connecting* with the reason under it. Turn aeroplane mode off:
+      it connects by itself within a few seconds.
+- [ ] Restart with Always-on VPN while the server is stopped: the notification says *No answer
+      from the server yet. Trying again.* and other apps have no connectivity. Start the server:
+      it connects by itself within about a minute.
+- [ ] While it waits: the slider in the app, *Disconnect* in the notification, the tile and the
+      widget each cancel it, and the VPN is then off. After cancelling from the notification with
+      the app open, the home screen shows the VPN as off, not *Connecting*.
+- [ ] Restart with Always-on VPN on a network that wants a sign-in (a hotel or café Wi-Fi): the
+      notification says *This network needs a sign-in*. Note whether the sign-in page can be
+      opened while the VPN waits. After signing in, it connects by itself.
+- [ ] Disconnect and connect again at once, several times, also while it says *Connecting*: the
+      last thing asked for is what happens, and a connection is never ended by an earlier
+      disconnect.
+- [ ] Restart with auto-connect on and Always-on off: reconnects after unlock, and waits in the
+      same way when there is no network yet. On a phone with a lock screen, note whether the
+      notification says *Waiting for Android's keystore* before the first unlock, and that it
+      connects after it.
+- [ ] Connect from the app with the server stopped: one check, then an error. It does not keep
+      trying.
+- [ ] With Always-on VPN on, crash the app (`adb shell am crash com.nothingvpn.app`): note
+      whether the VPN comes back by itself. On an Android 16 emulator it does not, which is an
+      open item in the README's next steps. With *Block connections without VPN* on, other apps
+      must have no connectivity until it is back.
 
 ## Servers and imports
 
@@ -67,6 +91,14 @@ packet capture (or the router's own) is needed for the lines marked **capture**.
 - [ ] Privacy Center › Saved servers says **Encrypted** and names where Android keeps the key. On a
       phone with a hardware keystore it says the key cannot be copied out; on one without, it says
       Android does not report hardware protection.
+- [ ] Debug build on an emulator, keystore stopped (`adb root`, `adb shell stop keystore2`), app
+      started afresh: Saved servers says **Key unavailable** and offers only *Try again*. Nothing
+      can be removed, and the servers are still in the app's database. Start the keystore again
+      and press *Try again*: every server is back.
+- [ ] Debug build, after deleting the app's key file
+      (`adb shell run-as <package> rm no_backup/saved-data.key`) and starting the app afresh: Saved
+      servers says **Encrypted, some unreadable** and counts them. *Remove unreadable* asks for
+      confirmation before anything is deleted.
 - [ ] Debug build, after adding a server and a subscription and connecting: searching the app's
       data for the server's password and the subscription's token finds nothing, for example
       `adb shell run-as <package> grep -rl <password> .`

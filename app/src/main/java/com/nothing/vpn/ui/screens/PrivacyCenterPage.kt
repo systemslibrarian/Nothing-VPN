@@ -113,6 +113,7 @@ internal fun PrivacyCenterPage(
     onUpdateSettings: ((AppSettingsState) -> AppSettingsState) -> Unit,
     onRunExitCheck: () -> Unit,
     onRemoveUnreadable: () -> Unit,
+    onRetryStorageKey: () -> Unit,
     onOpenSystemVpnSettings: () -> Unit,
     onOpenSplitTunneling: () -> Unit,
     onOpenServerProfile: () -> Unit
@@ -224,6 +225,7 @@ internal fun PrivacyCenterPage(
                             PrivacyAction.OPEN_SERVER_PROFILE -> onOpenServerProfile()
                             PrivacyAction.RUN_EXIT_CHECK -> onRunExitCheck()
                             PrivacyAction.REMOVE_UNREADABLE, PrivacyAction.RESET_STORAGE_KEY -> confirmRemoveUnreadable = true
+                            PrivacyAction.RETRY_STORAGE_KEY -> onRetryStorageKey()
                             null -> Unit
                         }
                     }
