@@ -83,7 +83,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.nothing.vpn.BuildConfig
+import androidx.compose.runtime.withFrameNanos
 import com.nothing.vpn.data.AppSettingsState
+import com.nothing.vpn.data.ServerEntity
+import com.nothing.vpn.vpn.ExitCheck
+import com.nothing.vpn.vpn.SecurityModes
 import com.nothing.vpn.ui.components.NothingSwitch
 import com.nothing.vpn.ui.components.NothingTopSquareButton
 import com.nothing.vpn.ui.theme.NothingCream
@@ -117,7 +121,25 @@ private enum class SettingsPage {
     ADVANCED,
     CUSTOM_DNS,
     MTU,
-    APPEARANCE
+    APPEARANCE,
+    PRIVACY_CENTER,
+    SERVER_PROFILE,
+    THIRD_PARTY_NOTICES
+}
+
+/** How far a page is from the overview, so "back" can tell a parent from a child. */
+private fun SettingsPage?.depth(): Int = when (this) {
+    null -> 0
+    SettingsPage.SPLIT_APPS, SettingsPage.SPLIT_IPS, SettingsPage.CUSTOM_DNS, SettingsPage.MTU,
+    SettingsPage.SERVER_PROFILE -> 2
+    else -> 1
+}
+
+private fun SettingsPage.parent(): SettingsPage? = when (this) {
+    SettingsPage.SPLIT_APPS, SettingsPage.SPLIT_IPS -> SettingsPage.SPLIT_TUNNELING
+    SettingsPage.CUSTOM_DNS, SettingsPage.MTU -> SettingsPage.ADVANCED
+    SettingsPage.SERVER_PROFILE -> SettingsPage.PRIVACY_CENTER
+    else -> null
 }
 
 internal fun nothingDebugInfo(serverCount: Int): String =
@@ -149,6 +171,10 @@ fun SettingsScreen(
     xrayLogs: List<String> = emptyList(),
     serverCount: Int = 0,
     bottomContentPadding: Dp = 0.dp,
+    selectedServer: ServerEntity? = null,
+    exitCheck: ExitCheck = ExitCheck.NotRun,
+    resolveServerConfig: (ServerEntity) -> String = { it.rawConfigJson },
+    onRunExitCheck: (ServerEntity) -> Unit = {},
     onUpdateSettings: ((AppSettingsState) -> AppSettingsState) -> Unit,
     onClearXrayLogs: () -> Unit = {},
     onShowMessage: (String) -> Unit = {},
@@ -156,13 +182,25 @@ fun SettingsScreen(
     onBack: () -> Unit
 ) {
     var page by remember { mutableStateOf<SettingsPage?>(null) }
+
+    // Every page shares one scrolling column. A page opens at its top, and going back returns to
+    // where the parent page was left.
+    val scrollState = rememberScrollState()
+    val savedScroll = remember { mutableMapOf<SettingsPage?, Int>() }
+    fun open(target: SettingsPage?) {
+        if (target.depth() > page.depth()) savedScroll[page] = scrollState.value else savedScroll.remove(page)
+        page = target
+    }
+    LaunchedEffect(page) {
+        val offset = savedScroll[page] ?: 0
+        // Returning to a longer page: let it lay out before scrolling back to the old position.
+        if (offset > 0) withFrameNanos { }
+        scrollState.scrollTo(offset)
+    }
+
     BackHandler {
-        when (page) {
-            null -> onBack()
-            SettingsPage.SPLIT_APPS, SettingsPage.SPLIT_IPS -> page = SettingsPage.SPLIT_TUNNELING
-            SettingsPage.CUSTOM_DNS, SettingsPage.MTU -> page = SettingsPage.ADVANCED
-            else -> page = null
-        }
+        val current = page
+        if (current == null) onBack() else open(current.parent())
     }
 
     val context = LocalContext.current
@@ -192,7 +230,7 @@ fun SettingsScreen(
                         debugInfo = { nothingDebugInfo(serverCount) },
                         onClear = onClearXrayLogs,
                         onShowMessage = onShowMessage,
-                        onBack = { page = null }
+                        onBack = { open(null) }
                     )
 
                     SettingsPage.SPLIT_APPS -> {
@@ -206,7 +244,7 @@ fun SettingsScreen(
                                     else it.copy(splitExcludeApps = packages)
                                 }
                             },
-                            onBack = { page = SettingsPage.SPLIT_TUNNELING }
+                            onBack = { open(SettingsPage.SPLIT_TUNNELING) }
                         )
                     }
 
@@ -221,7 +259,7 @@ fun SettingsScreen(
                                     else it.copy(splitExcludeIps = list)
                                 }
                             },
-                            onBack = { page = SettingsPage.SPLIT_TUNNELING }
+                            onBack = { open(SettingsPage.SPLIT_TUNNELING) }
                         )
                     }
                 }
@@ -232,17 +270,20 @@ fun SettingsScreen(
                 .widthIn(max = NothingSizes.MaxContent)
                 .fillMaxSize()
                 .align(Alignment.TopCenter)
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(scrollState)
                 .padding(horizontal = NothingScreenPadding)
         ) {
             val current = page
             if (current == null) {
                 SettingsOverview(
                     settings = settings,
+                    privacySummary = remember(settings, selectedServer) {
+                        SecurityModes.summaryLine(settings, selectedServer, selectedServer?.let(resolveServerConfig))
+                    },
                     serverCount = serverCount,
                     xrayLogs = xrayLogs,
-                    onOpenPage = { page = it },
-                    onOpenLogs = { page = SettingsPage.DEBUG_LOGS },
+                    onOpenPage = { open(it) },
+                    onOpenLogs = { open(SettingsPage.DEBUG_LOGS) },
                     onOpenAbout = { activeDialog = ActiveSettingDialog.ABOUT },
                     onShowMessage = onShowMessage
                 )
@@ -251,17 +292,15 @@ fun SettingsScreen(
                     page = current,
                     settings = settings,
                     onUpdateSettings = onUpdateSettings,
-                    onBack = {
-                        page = when (current) {
-                            SettingsPage.SPLIT_APPS, SettingsPage.SPLIT_IPS -> SettingsPage.SPLIT_TUNNELING
-                            SettingsPage.CUSTOM_DNS, SettingsPage.MTU -> SettingsPage.ADVANCED
-                            else -> null
-                        }
-                    },
-                    onOpenPage = { page = it },
+                    selectedServer = selectedServer,
+                    serverConfigJson = remember(selectedServer) { selectedServer?.let(resolveServerConfig) },
+                    exitCheck = exitCheck,
+                    onRunExitCheck = { selectedServer?.let(onRunExitCheck) },
+                    onBack = { open(current.parent()) },
+                    onOpenPage = { open(it) },
                     onShowMessage = onShowMessage,
-                    onOpenSplitIps = { page = SettingsPage.SPLIT_IPS },
-                    onOpenPerAppPicker = { page = SettingsPage.SPLIT_APPS },
+                    onOpenSplitIps = { open(SettingsPage.SPLIT_IPS) },
+                    onOpenPerAppPicker = { open(SettingsPage.SPLIT_APPS) },
                     onOpenSystemVpnSettings = {
                         try {
                             context.startActivity(
@@ -297,6 +336,7 @@ fun SettingsScreen(
 @Composable
 private fun SettingsOverview(
     settings: AppSettingsState,
+    privacySummary: String,
     serverCount: Int,
     xrayLogs: List<String>,
     onOpenPage: (SettingsPage) -> Unit,
@@ -336,6 +376,15 @@ private fun SettingsOverview(
         )
     }
 
+    SettingsSectionHeader("Privacy")
+    SettingsRow(
+        icon = NothingIcons.Shield,
+        title = "Privacy Center",
+        subtitle = privacySummary,
+        onClick = { onOpenPage(SettingsPage.PRIVACY_CENTER) },
+        testTag = "row_privacy_center"
+    )
+
     SettingsSectionHeader("Features")
     SettingsRow(
         icon = NothingIcons.Security,
@@ -365,7 +414,7 @@ private fun SettingsOverview(
     SettingsRow(
         icon = UsageHistoryIcon,
         title = "Usage & history",
-        subtitle = "Data use, connection log and app usage",
+        subtitle = if (settings.usageHistoryEnabled) "Data use, connection log and app usage" else "Off",
         onClick = { onOpenPage(SettingsPage.USAGE_HISTORY) },
         testTag = "row_usage_history"
     )
@@ -405,9 +454,12 @@ private fun SettingsOverview(
                 prefs.edit().putBoolean("notif_asked", true).apply()
                 notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             } else {
-                val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                    .putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName)
+                } else {
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", ctx.packageName, null))
+                }.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 runCatching { ctx.startActivity(intent) }
                     .onFailure { onShowMessage("Couldn't open notification settings") }
             }
@@ -478,12 +530,12 @@ private fun SettingsOverview(
                 .testTag("card_about_nothing")
         )
         Text(
-            text = "THIRD PARTY LICENSES",
+            text = "THIRD-PARTY NOTICES",
             style = NothingText.Label,
             color = NothingInk,
             modifier = Modifier
                 .clip(RoundedCornerShape(NothingRadius.Sm))
-                .clickable(role = Role.Button) { ctx.openUrl(AppLinks.LICENSE_URL, onShowMessage) }
+                .clickable(role = Role.Button) { onOpenPage(SettingsPage.THIRD_PARTY_NOTICES) }
                 .padding(NothingSpace.Sm)
                 .testTag("row_licenses")
         )
@@ -562,6 +614,10 @@ private fun SettingsDetail(
     page: SettingsPage,
     settings: AppSettingsState,
     onUpdateSettings: ((AppSettingsState) -> AppSettingsState) -> Unit,
+    selectedServer: ServerEntity?,
+    serverConfigJson: String?,
+    exitCheck: ExitCheck,
+    onRunExitCheck: () -> Unit,
     onBack: () -> Unit,
     onOpenPage: (SettingsPage) -> Unit,
     onShowMessage: (String) -> Unit,
@@ -585,6 +641,9 @@ private fun SettingsDetail(
         SettingsPage.CUSTOM_DNS -> "Custom DNS"
         SettingsPage.MTU -> "MTU"
         SettingsPage.APPEARANCE -> "Appearance"
+        SettingsPage.PRIVACY_CENTER -> "Privacy Center"
+        SettingsPage.SERVER_PROFILE -> "Server protection"
+        SettingsPage.THIRD_PARTY_NOTICES -> "Third-party notices"
     }
 
     Row(
@@ -631,7 +690,29 @@ private fun SettingsDetail(
 
         SettingsPage.KILL_SWITCH -> KillSwitchPage(onOpenSystemVpnSettings)
 
-        SettingsPage.USAGE_HISTORY -> UsageHistoryPage()
+        SettingsPage.USAGE_HISTORY -> UsageHistoryPage(
+            enabled = settings.usageHistoryEnabled,
+            onEnable = { onUpdateSettings { it.copy(usageHistoryEnabled = true) } }
+        )
+
+        SettingsPage.PRIVACY_CENTER -> PrivacyCenterPage(
+            settings = settings,
+            server = selectedServer,
+            serverConfigJson = serverConfigJson,
+            exitCheck = exitCheck,
+            onUpdateSettings = onUpdateSettings,
+            onRunExitCheck = onRunExitCheck,
+            onOpenSystemVpnSettings = onOpenSystemVpnSettings,
+            onOpenSplitTunneling = { onOpenPage(SettingsPage.SPLIT_TUNNELING) },
+            onOpenServerProfile = { onOpenPage(SettingsPage.SERVER_PROFILE) }
+        )
+
+        SettingsPage.SERVER_PROFILE -> ServerProfilePage(selectedServer, serverConfigJson)
+
+        SettingsPage.THIRD_PARTY_NOTICES -> {
+            val ctx = LocalContext.current
+            ThirdPartyNoticesPage(onOpenUrl = { ctx.openUrl(it, onShowMessage) })
+        }
 
         SettingsPage.AUTO_UPDATE -> {
             DetailDescription("Keep your server list fresh by refreshing subscriptions in the background.")

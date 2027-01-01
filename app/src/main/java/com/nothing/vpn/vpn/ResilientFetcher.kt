@@ -130,6 +130,7 @@ class ResilientFetcher(
             val req = Request.Builder()
                 .url(routeUrl)
                 .header("User-Agent", USER_AGENT)
+                .tag(SubscriptionRequest::class.java, SubscriptionRequest)
                 .build()
 
             httpClient.newCall(req).execute().use { resp ->
@@ -239,6 +240,7 @@ class ResilientFetcher(
                         .url(url)
                         .header("User-Agent", USER_AGENT)
                         .header("Range", "bytes=$start-$end")
+                        .tag(SubscriptionRequest::class.java, SubscriptionRequest)
                         .build()
                     httpClient.newCall(req).execute().use { resp ->
                         if (resp.code == 206 || resp.isSuccessful) {

@@ -71,6 +71,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.LaunchedEffect
@@ -80,9 +81,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import com.nothing.vpn.vpn.ServerIpDetails
-import java.time.ZoneId
-import java.time.ZonedDateTime
-import java.time.format.DateTimeFormatter
+import java.text.SimpleDateFormat
+import java.util.Date
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -95,7 +95,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.nothing.vpn.data.PrivacySwitches
 import com.nothing.vpn.data.ServerEntity
+import com.nothing.vpn.vpn.ServerCryptoProfiles
+import com.nothing.vpn.vpn.XrayVpnService
 import com.nothing.vpn.ui.ConnectionTelemetryState
 import com.nothing.vpn.ui.components.NothingSlideActionPill
 import com.nothing.vpn.ui.components.NothingStatusBrandRow
@@ -122,6 +125,7 @@ import com.nothing.vpn.ui.theme.NothingTopBtnBorder
 import com.nothing.vpn.ui.theme.NothingTopBtnFill
 import com.nothing.vpn.ui.theme.nothingPressScale
 import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.max
 
 internal fun formatConsumerProtocol(raw: String, transport: String? = null): String {
@@ -195,7 +199,16 @@ fun ConnectedHomeScreen(
         land = displayInk.copy(alpha = 0.07f), landActive = displayInk.copy(alpha = 0.18f),
         landLine = displayInk.copy(alpha = 0.14f)
     )
-    val pinTone = when (homePhase) { 2 -> NothingSuccess; 1 -> NothingWarning; else -> NothingRed }
+    // "Protected" is only said of a tunnel that is encrypted. Connected through a server that
+    // does not encrypt it, the screen says so instead.
+    val liveUnencrypted by XrayVpnService.tunnelUnencrypted.collectAsState()
+    val notEncrypted = homePhase == 2 && liveUnencrypted
+    val pinTone = when {
+        notEncrypted -> NothingWarning
+        homePhase == 2 -> NothingSuccess
+        homePhase == 1 -> NothingWarning
+        else -> NothingRed
+    }
 
     Box(
         modifier = Modifier
@@ -209,7 +222,13 @@ fun ConnectedHomeScreen(
                 dotColor = pinTone,
                 colors = palette,
                 centerY = 0.40f,
-                pin = when (homePhase) { 2 -> MapPin.Connected; 1 -> MapPin.Connecting; else -> MapPin.Selected },
+                // The green halo means "protected", so an unencrypted tunnel gets the plain pin.
+                pin = when {
+                    notEncrypted -> MapPin.Connecting
+                    homePhase == 2 -> MapPin.Connected
+                    homePhase == 1 -> MapPin.Connecting
+                    else -> MapPin.Selected
+                },
                 modifier = Modifier.fillMaxSize()
             )
         } else {
@@ -235,6 +254,7 @@ fun ConnectedHomeScreen(
             ) { phase ->
                 HomeContent(
                     phase = phase,
+                    notEncrypted = notEncrypted && phase == 2,
                     selectedServer = selectedServer,
                     telemetry = telemetry,
                     tunModeEnabled = tunModeEnabled,
@@ -254,6 +274,7 @@ fun ConnectedHomeScreen(
 @Composable
 private fun HomeContent(
     phase: Int,
+    notEncrypted: Boolean,
     selectedServer: ServerEntity?,
     telemetry: ConnectionTelemetryState,
     tunModeEnabled: Boolean,
@@ -285,11 +306,17 @@ private fun HomeContent(
     val chipIp = if (phase == 2) serverIp else cleanIpDisplay
 
     val protectedPhase = phase == 2
-    val titleText = when (phase) { 2 -> "YOU ARE PROTECTED."; 1 -> "CONNECTING."; else -> "YOU ARE UNPROTECTED." }
-    val pc = nothingPhaseColors(phase)
-    val titleColor = when (phase) {
-        0 -> NothingRed
-        2 -> NothingSuccess
+    val titleText = when {
+        notEncrypted -> "NOT ENCRYPTED."
+        phase == 2 -> "YOU ARE PROTECTED."
+        phase == 1 -> "CONNECTING."
+        else -> "YOU ARE UNPROTECTED."
+    }
+    val pc = nothingPhaseColors(if (notEncrypted) 1 else phase)
+    val titleColor = when {
+        phase == 0 -> NothingRed
+        notEncrypted -> NothingWarning
+        phase == 2 -> NothingSuccess
         else -> NothingDisplayInk
     }
 
@@ -336,6 +363,16 @@ private fun HomeContent(
                 ipColor = pc.muted,
                 modifier = Modifier.testTag("row_real_ip")
             )
+            if (notEncrypted) {
+                Spacer(modifier = Modifier.height(NothingSpace.Sm))
+                Text(
+                    text = "Connected, but this server does not encrypt the tunnel. " +
+                        "Your network can still read your traffic.",
+                    style = NothingText.Small,
+                    color = NothingWarning,
+                    modifier = Modifier.testTag("home_not_encrypted_note")
+                )
+            }
 
             Spacer(
                 modifier = Modifier
@@ -727,10 +764,16 @@ private fun ScrambleText(
 
 private val IPV4_REGEX = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
 
+private val KNOWN_TIME_ZONE_IDS: Set<String> by lazy { TimeZone.getAvailableIDs().toHashSet() }
+
 private fun formatServerLocalTime(timezone: String): String? {
     if (timezone.isBlank()) return null
     return try {
-        ZonedDateTime.now(ZoneId.of(timezone)).format(DateTimeFormatter.ofPattern("EEE, MMM d · hh:mm a", Locale.US))
+        // java.util instead of java.time: the app supports Android 7, where java.time is missing.
+        if (timezone !in KNOWN_TIME_ZONE_IDS) return null
+        SimpleDateFormat("EEE, MMM d · hh:mm a", Locale.US)
+            .apply { timeZone = TimeZone.getTimeZone(timezone) }
+            .format(Date())
     } catch (_: Exception) {
         null
     }
@@ -807,7 +850,17 @@ private fun ServerDetailsPanel(
             }
         } else if (details == null) {
             Spacer(modifier = Modifier.height(NothingSpace.Xs))
-            Text("Extra network info unavailable right now.", fontFamily = NothingMonoFamily, fontSize = NothingType.Caption, color = mutedColor)
+            Text(
+                text = if (PrivacySwitches.onlineLookups) {
+                    "Extra network info unavailable right now."
+                } else {
+                    "Location and network details are not looked up while online lookups are off in Privacy Center."
+                },
+                fontFamily = NothingMonoFamily,
+                fontSize = NothingType.Caption,
+                lineHeight = NothingLineHeight.Caption,
+                color = mutedColor
+            )
         }
         Spacer(modifier = Modifier.height(NothingSpace.Xs))
         TextButton(onClick = onManageServers, contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 0.dp, vertical = NothingSpace.Xs)) {
@@ -955,6 +1008,17 @@ fun ServerItemRowContent(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            // Said in words, not only in colour: a tunnel that is not encrypted, or cannot start.
+            val linkWarning = remember(server.rawConfigJson, server.shareUri) { ServerCryptoProfiles.listWarning(server) }
+            if (linkWarning != null) {
+                Text(
+                    text = linkWarning.uppercase(),
+                    style = NothingText.Label,
+                    color = NothingError,
+                    maxLines = 1,
+                    modifier = Modifier.testTag("server_link_warning_${server.id}")
+                )
+            }
         }
 
         Spacer(modifier = Modifier.width(NothingSpace.Sm))
@@ -1006,8 +1070,7 @@ fun ServerItemRowContent(
                             menuExpanded = false
                             val payload = server.shareUri.ifBlank { server.rawConfigJson }
                             if (payload.isNotBlank()) {
-                                val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                                cm?.setPrimaryClip(android.content.ClipData.newPlainText("Nothing VPN Server", payload))
+                                com.nothing.vpn.ui.copySecret(context, "Nothing VPN Server", payload)
                                 onCopyFeedback("Copied server config for ${server.countryName}")
                             }
                         }

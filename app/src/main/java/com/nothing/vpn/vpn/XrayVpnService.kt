@@ -13,10 +13,9 @@ import android.net.VpnService
 import android.os.Build
 import android.os.SystemClock
 import android.os.ParcelFileDescriptor
-import android.provider.Settings
-import android.util.Base64
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import com.nothing.vpn.BuildConfig
 import com.nothing.vpn.MainActivity
 import com.nothing.vpn.R
 import com.nothing.vpn.data.ActiveTunnelSnapshot
@@ -27,9 +26,7 @@ import com.nothing.vpn.data.UsageSession
 import com.nothing.vpn.data.UsageStore
 import com.nothing.vpn.data.VpnDatabase
 import com.nothing.vpn.data.VpnPreferencesStore
-import go.Seq
 import java.net.InetAddress
-import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.ArrayDeque
 import java.util.Date
@@ -44,6 +41,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import java.lang.ref.WeakReference
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -58,6 +56,15 @@ data class TunnelTrafficSnapshot(
     val uploadBytesPerSec: Long = 0L,
     val downloadBytesPerSec: Long = 0L,
     val elapsedSeconds: Long = 0L
+)
+
+/** What Android says about this VPN, as opposed to what the app believes. */
+data class AndroidVpnReport(
+    /** Android restarts the VPN by itself ("Always-on VPN"). */
+    val alwaysOn: Boolean,
+    /** Android blocks traffic that does not go through the VPN ("Block connections without VPN"). */
+    val lockdown: Boolean,
+    val atMillis: Long
 )
 
 class XrayVpnService : VpnService() {
@@ -75,9 +82,6 @@ class XrayVpnService : VpnService() {
 
     @Volatile
     private var coreController: CoreController? = null
-
-    @Volatile
-    private var coreEnvInitialized = false
 
     @Volatile
     private var statsTask: ScheduledFuture<*>? = null
@@ -271,9 +275,28 @@ class XrayVpnService : VpnService() {
         if (commandGeneration.get() != gen) return
         teardownActiveResources()
         if (commandGeneration.get() != gen) return
+        _tunnelUnencrypted.value = false
 
         val rootSettings = VpnPreferencesStore(applicationContext).loadSettings()
-        if (rootSettings.rootMode && tunMode) {
+
+        // Every configuration passes through here on its way to the core, whether it came from the
+        // app just now, from a quick-settings tile, from boot, or from a snapshot an older version
+        // of the app saved. See XrayConfigHardening for what is enforced.
+        @Suppress("NAME_SHADOWING")
+        val xrayJson = XrayConfigHardening.harden(xrayJson, tunMode = tunMode, mtu = rootSettings.mtu)
+            ?.also { (_, report) -> report.describe().forEach { appendLog(it) } }
+            ?.first
+            ?: run {
+                fail("Connection failed: this server's configuration is not valid")
+                try {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                } catch (_: Exception) {
+                }
+                stopSelf()
+                return
+            }
+
+        if (rootSettings.rootMode && BuildConfig.ROOT_MODE && tunMode) {
             startRootTunnel(
                 gen = gen,
                 mtu = rootSettings.mtu,
@@ -352,7 +375,7 @@ class XrayVpnService : VpnService() {
             val core = Libv2ray.newCoreController(CoreCallback(gen))
             coreController = core
             core.startLoop(xrayJson, tunFd)
-            appendLog("Xray core loop started (${if (tunMode) "fd=$tunFd" else "SOCKS 10808"})")
+            appendLog("Xray core loop started (${if (tunMode) "fd=$tunFd" else "SOCKS ${XrayConfigHardening.SOCKS_PORT}"})")
 
             if (commandGeneration.get() != gen) {
                 teardownActiveResources()
@@ -405,15 +428,23 @@ class XrayVpnService : VpnService() {
             _trafficSnapshot.value = TunnelTrafficSnapshot()
             setConnectStage(0)
             _isServiceRunning.value = true
+            publishAndroidReport()
             beginUsageSession(country)
             NothingTileService.requestTileUpdate(applicationContext)
             startTrafficStatsPolling(gen, core)
             startNetworkMonitor(gen)
 
-            val verifiedSubtitle = if (tunMode) {
+            // Judged from the configuration the core is actually running, whoever started it.
+            val unencrypted = ServerCryptoProfiles.fromConfig(xrayJson).encryption == TunnelEncryption.NOT_ENCRYPTED
+            _tunnelUnencrypted.value = unencrypted
+            if (unencrypted) {
+                appendLog("WARNING: this server does not encrypt the tunnel")
+                _serviceNotice.value = "Connected, but this server does not encrypt the tunnel"
+            }
+            val verifiedSubtitle = (if (unencrypted) "Not encrypted · " else "") + if (tunMode) {
                 if (enableIpv6) "IPv4 + IPv6 · $host" else "$host"
             } else {
-                "Proxy 127.0.0.1:10808 · $host"
+                "Proxy 127.0.0.1:${XrayConfigHardening.SOCKS_PORT} · $host"
             }
             updateForegroundNotification(country, verifiedSubtitle)
         } catch (e: Throwable) {
@@ -460,6 +491,7 @@ class XrayVpnService : VpnService() {
             _trafficSnapshot.value = TunnelTrafficSnapshot()
             setConnectStage(0)
             _isServiceRunning.value = true
+            publishAndroidReport()
             beginUsageSession(snapshot.country)
             NothingTileService.requestTileUpdate(applicationContext)
             startRootStatsPolling(gen, core)
@@ -574,15 +606,20 @@ class XrayVpnService : VpnService() {
                     dao.updateServer(failedServer.copy(failCount = failedServer.failCount + 1, isSelected = false))
                 }
 
-                val candidates = all
-                    .filterNot { it.host == activeHost && it.port == activePort }
+                val parser = V2RayParserAndFetcher()
+                // Never fail over from an encrypted tunnel to an unencrypted one.
+                val candidates = FailoverPolicy
+                    .eligible(
+                        failed = failedServer,
+                        candidates = all.filterNot { it.host == activeHost && it.port == activePort },
+                        resolve = parser::resolveConfigJson
+                    )
                     .sortedWith(
                         compareBy<com.nothing.vpn.data.ServerEntity> { it.failCount }
                             .thenBy { if (it.pingMs > 0) it.pingMs else Int.MAX_VALUE }
                             .thenBy { it.protocolTier }
                     )
 
-                val parser = V2RayParserAndFetcher()
                 var chosen: com.nothing.vpn.data.ServerEntity? = null
                 for (candidate in candidates.take(6)) {
                     val probe = parser.measureRealXrayDelayOrNull(applicationContext, candidate, settings)
@@ -602,10 +639,11 @@ class XrayVpnService : VpnService() {
                     return@launch
                 }
 
-                dao.clearSelection()
-                dao.updateServer(chosen.copy(isSelected = true))
                 val baseJson = parser.resolveConfigJson(chosen)
                 val runtimeJson = parser.applyRuntimeSettingsToXrayJson(baseJson, settings)
+                    ?: error("the reserve server's configuration is not valid")
+                dao.clearSelection()
+                dao.updateServer(chosen.copy(isSelected = true))
                 val nextGen = commandGeneration.incrementAndGet()
                 appendLog("Smart failover -> ${chosen.countryName} (${chosen.host}:${chosen.port}) [$reason]")
                 _serviceNotice.value = "Switched to ${chosen.countryName} ($reason)"
@@ -879,7 +917,8 @@ class XrayVpnService : VpnService() {
                 if (bypassSelectedApps) builder.addDisallowedApplication(pkg)
                 else builder.addAllowedApplication(pkg)
             } catch (_: PackageManager.NameNotFoundException) {
-                Log.w(TAG, "Skipping unavailable per-app package: $pkg")
+                // The name of an installed app stays out of the system log in release builds.
+                if (BuildConfig.DEBUG) Log.w(TAG, "Skipping unavailable per-app package: $pkg")
             }
         }
         if (bypassSelectedApps) {
@@ -887,23 +926,21 @@ class XrayVpnService : VpnService() {
         }
     }
 
-    private fun initializeXray() {
-        if (coreEnvInitialized) return
-        Seq.setContext(applicationContext)
-        val androidId = Settings.Secure.getString(
-            contentResolver,
-            Settings.Secure.ANDROID_ID
-        ).orEmpty()
-        val deviceId = Base64.encodeToString(
-            MessageDigest.getInstance("SHA-256")
-                .digest("nothing:$androidId".toByteArray(Charsets.UTF_8))
-                .copyOf(32),
-            Base64.NO_PADDING or Base64.URL_SAFE or Base64.NO_WRAP
-        )
-        val assetPath = (applicationContext.getExternalFilesDir("assets")
-            ?: applicationContext.getDir("assets", MODE_PRIVATE)).absolutePath
-        Libv2ray.initCoreEnv(assetPath, deviceId)
-        coreEnvInitialized = true
+    private fun initializeXray() = XrayCoreEnv.ensureInitialized(applicationContext)
+
+    /**
+     * Asks Android whether it keeps this VPN always on and whether it blocks traffic that does
+     * not go through it. Android only answers a running VPN service, and only from Android 10.
+     */
+    private fun publishAndroidReport() {
+        liveInstance = WeakReference(this)
+        _androidReport.value = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                AndroidVpnReport(alwaysOn = isAlwaysOn, lockdown = isLockdownEnabled, atMillis = System.currentTimeMillis())
+            }.getOrNull()
+        } else {
+            null
+        }
     }
 
     private fun selectedDns(mode: String): String = when {
@@ -914,7 +951,8 @@ class XrayVpnService : VpnService() {
     }
 
     private fun fail(message: String) {
-        Log.e(TAG, message)
+        // Messages can name the server, so they stay in the in-app log and out of the system log.
+        if (BuildConfig.DEBUG) Log.e(TAG, message)
         appendLog("ERROR: $message")
         setConnectStage(0)
         _isServiceRunning.value = false
@@ -940,6 +978,8 @@ class XrayVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        if (liveInstance?.get() === this) liveInstance = null
+        _androidReport.value = null
         notifState = NState.Idle
         val gen = commandGeneration.incrementAndGet()
         setConnectStage(0)
@@ -1133,7 +1173,7 @@ class XrayVpnService : VpnService() {
 
         override fun onEmitStatus(level: Long, message: String?): Long {
             if (!message.isNullOrBlank()) {
-                Log.d(TAG, "Xray[$level]: $message")
+                if (BuildConfig.DEBUG) Log.d(TAG, "Xray[$level]: $message")
                 appendLog("Xray[$level]: ${message.trim()}")
             }
             return 0
@@ -1208,6 +1248,28 @@ class XrayVpnService : VpnService() {
         val trafficSnapshot: StateFlow<TunnelTrafficSnapshot> = _trafficSnapshot.asStateFlow()
         private val _logs = MutableStateFlow<List<String>>(emptyList())
         val logs: StateFlow<List<String>> = _logs.asStateFlow()
+
+        private val _tunnelUnencrypted = MutableStateFlow(false)
+
+        /**
+         * True while the running tunnel's link to its server is not encrypted, judged from the
+         * configuration the core was started with. Only meaningful while the service is running.
+         */
+        val tunnelUnencrypted: StateFlow<Boolean> = _tunnelUnencrypted.asStateFlow()
+
+        private val _androidReport = MutableStateFlow<AndroidVpnReport?>(null)
+
+        /** Android's own statement about always-on and lockdown. Null when it has not made one. */
+        val androidReport: StateFlow<AndroidVpnReport?> = _androidReport.asStateFlow()
+
+        @Volatile
+        private var liveInstance: WeakReference<XrayVpnService>? = null
+
+        /** Asks Android again, for when the user may have changed the system setting. */
+        fun refreshAndroidReport() {
+            val service = liveInstance?.get()
+            if (service != null && _isServiceRunning.value) service.publishAndroidReport() else _androidReport.value = null
+        }
 
         internal fun setConnectStage(stage: Int) {
             _connectStage.value = stage

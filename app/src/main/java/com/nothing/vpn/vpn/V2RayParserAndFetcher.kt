@@ -1,22 +1,20 @@
 package com.nothing.vpn.vpn
 
 import android.content.Context
-import android.provider.Settings
 import android.util.Base64
 import com.nothing.vpn.data.AppSettingsState
 import com.nothing.vpn.data.FetchingProgressState
 import com.nothing.vpn.data.FetchingStage
+import com.nothing.vpn.data.PrivacySwitches
 import com.nothing.vpn.data.ProbeUrls
 import com.nothing.vpn.data.ServerEntity
 import com.nothing.vpn.data.SubscriptionEntity
 import com.nothing.vpn.data.SubscriptionMeta
-import go.Seq
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
 import java.net.URLDecoder
-import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -35,6 +33,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import com.nothing.vpn.vpn.NetworkPolicy.withPrivacyPolicy
 import libv2ray.Libv2ray
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -55,7 +54,12 @@ data class PublicIpInfo(
     val city: String = "",
     val latitude: Double? = null,
     val longitude: Double? = null
-)
+) {
+    companion object {
+        /** What the app shows instead of an address when the user has turned online lookups off. */
+        val LOOKUPS_OFF = PublicIpInfo(ip = "Address lookups off", country = "", countryCode = "XX", isp = "")
+    }
+}
 
 data class ServerIpDetails(
     val ip: String,
@@ -78,11 +82,13 @@ class V2RayParserAndFetcher {
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
         .followRedirects(true)
+        .withPrivacyPolicy()
         .build()
 
     private val geoHttpClient = OkHttpClient.Builder()
         .connectTimeout(3, TimeUnit.SECONDS)
         .readTimeout(3, TimeUnit.SECONDS)
+        .withPrivacyPolicy()
         .build()
 
     private val resilientFetcher = ResilientFetcher(httpClient)
@@ -90,9 +96,6 @@ class V2RayParserAndFetcher {
     private val geoIpCache = ConcurrentHashMap<String, Pair<String, String>>()
     private val exitGeoCache = ConcurrentHashMap<String, Pair<String, String>>()
     private val serverDetailsCache = ConcurrentHashMap<String, ServerIpDetails>()
-
-    @Volatile
-    private var coreEnvInitialized = false
 
     fun evictConnectionPools() {
         try {
@@ -112,9 +115,7 @@ class V2RayParserAndFetcher {
     ): Result<List<ServerEntity>> = withContext(Dispatchers.IO) {
         try {
             val cleanUrl = subscriptionUrl.trim()
-            require(cleanUrl.startsWith("http://") || cleanUrl.startsWith("https://")) {
-                "Subscription link must start with https:// or http://"
-            }
+            requireUsableSubscriptionUrl(cleanUrl)
 
             runStreamingFetchAndBenchmarkPipeline(
                 urls = listOf(cleanUrl),
@@ -143,9 +144,7 @@ class V2RayParserAndFetcher {
     ): Result<List<ServerEntity>> = withContext(Dispatchers.IO) {
         try {
             val cleanUrl = subscriptionUrl.trim()
-            require(cleanUrl.startsWith("http://") || cleanUrl.startsWith("https://")) {
-                "Subscription link must start with https:// or http://"
-            }
+            requireUsableSubscriptionUrl(cleanUrl)
 
             val seenKeys = ConcurrentHashMap.newKeySet<String>()
             val subnetCounts = ConcurrentHashMap<String, AtomicInteger>()
@@ -281,6 +280,13 @@ class V2RayParserAndFetcher {
             val orderedSubs = BetaSourceScorer.orderSources(subscriptions).take(8)
             val fallback = if (orderedSubs.isEmpty()) fallbackUrls.distinct().take(8) else emptyList()
 
+            // If every source is a plain-HTTP link that the user has not allowed, say so instead
+            // of reporting an empty result. (Individual blocked links among others are skipped.)
+            val sources = orderedSubs.map { it.url } + fallback
+            if (sources.isNotEmpty() && sources.all { isBlockedPlainHttp(it) }) {
+                requireUsableSubscriptionUrl(sources.first().trim())
+            }
+
             runStreamingFetchAndBenchmarkPipeline(
                 urls = fallback,
                 subscriptions = orderedSubs,
@@ -339,7 +345,9 @@ class V2RayParserAndFetcher {
         fun updateDiscoveredCountry(code: String?, name: String?) {
             val cleanCode = code?.trim()?.uppercase().orEmpty()
             if (cleanCode.length == 2 && cleanCode != "XX") {
-                val resolvedName = name?.takeIf { it.isNotBlank() && !it.startsWith("Resolving", ignoreCase = true) }
+                val resolvedName = name?.takeIf {
+                    it.isNotBlank() && !it.startsWith("Resolving", ignoreCase = true) && it != UNKNOWN_LOCATION
+                }
                     ?: countryNameFromIsoCode(cleanCode)
                 discoveredCountries.putIfAbsent(cleanCode, resolvedName)
             }
@@ -968,7 +976,9 @@ class V2RayParserAndFetcher {
 
         val exitGeoTask = async(Dispatchers.IO) {
             val (withIps, geoMap) = geoTask.await()
-            if (context == null || nativeUnavailable) return@async emptyMap<String, Pair<String, String>>()
+            if (context == null || nativeUnavailable || !PrivacySwitches.onlineLookups) {
+                return@async emptyMap<String, Pair<String, String>>()
+            }
             val exitSem = Semaphore(3)
             withIps.filter { server ->
                 val explicit = server.countryCode.takeIf { it.length == 2 && it != "XX" }
@@ -1069,6 +1079,7 @@ class V2RayParserAndFetcher {
     }
 
     suspend fun fetchDevicePublicIpInfo(socksProxyPort: Int? = null): PublicIpInfo = withContext(Dispatchers.IO) {
+        if (!PrivacySwitches.onlineLookups) return@withContext PublicIpInfo.LOOKUPS_OFF
         evictConnectionPools()
         val client = if (socksProxyPort != null) {
             geoHttpClient.newBuilder()
@@ -1179,6 +1190,38 @@ class V2RayParserAndFetcher {
         PublicIpInfo("Unavailable", "Unknown", "XX", "Unavailable")
     }
 
+    /**
+     * Asks which address sites see through [server], and which address this phone has without it.
+     *
+     * This is the one lookup the user can start by hand, so it runs even when automatic lookups
+     * are switched off. It uses a separate, short-lived connection through the server: the app is
+     * kept out of its own tunnel and cannot send a request through the live one.
+     */
+    suspend fun runExitCheck(
+        context: Context,
+        server: ServerEntity,
+        settings: AppSettingsState,
+        networkKey: String
+    ): ExitCheck.Done = withContext(Dispatchers.IO) {
+        val own = async { ThroughputProbe.lookupOwnAddresses(geoHttpClient) }
+        val exit = async {
+            runCatching {
+                ensureCoreEnvInitialized(context)
+                ThroughputProbe.probeExit(server, this@V2RayParserAndFetcher, settings, userInitiated = true)
+            }.getOrNull()
+        }
+        val exitInfo = exit.await()
+        ExitCheck.Done(
+            serverKey = ExitCheck.serverKey(server),
+            networkKey = networkKey,
+            atMillis = System.currentTimeMillis(),
+            ownAddresses = own.await(),
+            exitIp = exitInfo?.ip.orEmpty(),
+            exitCountry = exitInfo?.country.orEmpty(),
+            ownNetworkHasIpv6 = NetworkIdentity.hasPublicIpv6(context)
+        )
+    }
+
     suspend fun enrichServerWithIpAndCountry(
         server: ServerEntity,
         rank: Int = server.rankOrder
@@ -1205,6 +1248,7 @@ class V2RayParserAndFetcher {
     }
 
     private suspend fun fetchBatchGeoIpMap(ips: List<String>): Map<String, Pair<String, String>> = coroutineScope {
+        if (!PrivacySwitches.onlineLookups) return@coroutineScope emptyMap()
         val validIps = ips.filter { it.isNotBlank() && it.contains(".") }.distinct().take(120)
         if (validIps.isEmpty()) return@coroutineScope emptyMap()
         val sem = Semaphore(20)
@@ -1221,6 +1265,7 @@ class V2RayParserAndFetcher {
     }
 
     suspend fun fetchServerIpDetails(ip: String): ServerIpDetails? = withContext(Dispatchers.IO) {
+        if (!PrivacySwitches.onlineLookups) return@withContext null
         if (ip.isBlank() || ip.contains(":")) return@withContext null
         serverDetailsCache[ip]?.let { return@withContext it }
         try {
@@ -1285,6 +1330,7 @@ class V2RayParserAndFetcher {
     }
 
     private fun lookupSingleGeoCountryForIp(ip: String): Pair<String, String>? {
+        if (!PrivacySwitches.onlineLookups) return null
         if (ip.isBlank() || ip.contains(":")) return null
         try {
             val req = Request.Builder()
@@ -1459,7 +1505,7 @@ class V2RayParserAndFetcher {
     }
 
     internal fun buildRealPingConfig(baseConfig: String, settings: AppSettingsState): String {
-        val full = applyRuntimeSettingsToXrayJson(baseConfig, settings.copy(tunMode = false))
+        val full = applyRuntimeSettingsToXrayJson(baseConfig, settings.copy(tunMode = false)) ?: return baseConfig
         return try {
             val root = JSONObject(full)
             root.put("inbounds", JSONArray())
@@ -1481,21 +1527,7 @@ class V2RayParserAndFetcher {
         }
     }
 
-    private fun ensureCoreEnvInitialized(context: Context) {
-        if (coreEnvInitialized) return
-        val app = context.applicationContext
-        Seq.setContext(app)
-        val androidId = Settings.Secure.getString(app.contentResolver, Settings.Secure.ANDROID_ID).orEmpty()
-        val deviceId = Base64.encodeToString(
-            MessageDigest.getInstance("SHA-256")
-                .digest("nothing:$androidId".toByteArray(Charsets.UTF_8))
-                .copyOf(32),
-            Base64.NO_PADDING or Base64.URL_SAFE or Base64.NO_WRAP
-        )
-        val assetPath = (app.getExternalFilesDir("assets") ?: app.getDir("assets", 0)).absolutePath
-        Libv2ray.initCoreEnv(assetPath, deviceId)
-        coreEnvInitialized = true
-    }
+    private fun ensureCoreEnvInitialized(context: Context) = XrayCoreEnv.ensureInitialized(context)
 
     suspend fun resolveServerIpAddress(host: String): String = withContext(Dispatchers.IO) {
         val trimmed = host.trim()
@@ -1565,10 +1597,10 @@ class V2RayParserAndFetcher {
             lower.startsWith("ss://") -> parseShadowsocksUri(clean, subscriptionUrl, isCustom)
             lower.startsWith("hy2://") || lower.startsWith("hysteria2://") ->
                 parseHysteria2Uri(clean, subscriptionUrl, isCustom)
-            lower.startsWith("wireguard://") -> parseWireGuardUri(clean, subscriptionUrl, isCustom)
-            lower.startsWith("socks://") || lower.startsWith("socks5://") ->
+            lower.startsWith("wireguard://") || lower.startsWith("wg://") ->
+                parseWireGuardUri(clean, subscriptionUrl, isCustom)
+            lower.startsWith("socks://") || lower.startsWith("socks5://") || lower.startsWith("socks5h://") ->
                 parseSocksUri(clean, subscriptionUrl, isCustom)
-            lower.startsWith("tuic://") -> null
             else -> null
         }
     }
@@ -1584,7 +1616,8 @@ class V2RayParserAndFetcher {
         val spiderX: String = "",
         val flow: String = "",
         val alpn: List<String> = emptyList(),
-        val allowInsecure: Boolean = false,
+        val pinnedCertSha256: String = "",
+        val verifyCertByName: String = "",
         val obfs: String = "",
         val obfsPassword: String = "",
         val mport: String = ""
@@ -1614,10 +1647,8 @@ class V2RayParserAndFetcher {
 
             val queryParams = parseQueryParams(rawQuery)
             val sni = (queryParams["sni"] ?: queryParams["peer"] ?: "").trim()
-            val allowInsecure = queryParams["insecure"] == "1" ||
-                queryParams["insecure"].equals("true", ignoreCase = true) ||
-                queryParams["allowInsecure"] == "1" ||
-                queryParams["allowInsecure"].equals("true", ignoreCase = true)
+            val pinnedCert = (queryParams["pcs"] ?: queryParams["pinSHA256"]).orEmpty().trim()
+            val verifyName = queryParams["vcn"].orEmpty().trim()
             val obfs = queryParams["obfs"].orEmpty().trim()
             val obfsPassword = queryParams["obfs-password"].orEmpty().trim()
             val mport = queryParams["mport"].orEmpty().trim()
@@ -1649,7 +1680,8 @@ class V2RayParserAndFetcher {
                 security = "tls",
                 network = "hysteria",
                 alpn = alpn,
-                allowInsecure = allowInsecure,
+                pinnedCertSha256 = pinnedCert,
+                verifyCertByName = verifyName,
                 obfs = obfs,
                 obfsPassword = obfsPassword,
                 mport = mport
@@ -1733,7 +1765,8 @@ class V2RayParserAndFetcher {
                 grpcServiceName = if (normalizedNetwork == "grpc") path else "",
                 fingerprint = fp,
                 alpn = alpn,
-                allowInsecure = json.optString("skip-cert-verify") == "true" || json.optBoolean("allowInsecure", false)
+                pinnedCertSha256 = json.optString("pcs").trim(),
+                verifyCertByName = json.optString("vcn").trim()
             )
             entity.copy(rawConfigJson = generateXrayJsonForServer(entity, params))
         } catch (_: Exception) {
@@ -1784,8 +1817,8 @@ class V2RayParserAndFetcher {
                 ?.map { it.trim() }
                 ?.filter { it.isNotEmpty() }
                 .orEmpty()
-            val allowInsecure = queryParams["allowInsecure"] == "1" ||
-                queryParams["allowInsecure"].equals("true", ignoreCase = true)
+            val pinnedCert = queryParams["pcs"].orEmpty().trim()
+            val verifyName = queryParams["vcn"].orEmpty().trim()
 
             val normalizedNetwork = when (rawType) {
                 "ws", "websocket" -> "ws"
@@ -1844,7 +1877,8 @@ class V2RayParserAndFetcher {
                 spiderX = spx,
                 flow = flow,
                 alpn = alpn,
-                allowInsecure = allowInsecure
+                pinnedCertSha256 = pinnedCert,
+                verifyCertByName = verifyName
             )
             entity.copy(rawConfigJson = generateXrayJsonForServer(entity, params))
         } catch (_: Exception) {
@@ -2405,9 +2439,17 @@ class V2RayParserAndFetcher {
                 streamSettings.put("realitySettings", realityObj)
             }
             "tls" -> {
+                // Certificates are always verified. A server with a private or self-signed
+                // certificate is supported through pinning (pcs) or an expected name (vcn), the
+                // replacements Xray provides for the removed "allowInsecure" switch.
                 val tlsObj = JSONObject()
                     .put("serverName", effectiveSni)
-                    .put("allowInsecure", params?.allowInsecure ?: false)
+                if (!params?.pinnedCertSha256.isNullOrBlank()) {
+                    tlsObj.put("pinnedPeerCertSha256", params?.pinnedCertSha256)
+                }
+                if (!params?.verifyCertByName.isNullOrBlank()) {
+                    tlsObj.put("verifyPeerCertByName", params?.verifyCertByName)
+                }
                 if (!params?.fingerprint.isNullOrBlank() && protocolLower != "hysteria") {
                     tlsObj.put("fingerprint", params?.fingerprint)
                 }
@@ -2525,69 +2567,23 @@ class V2RayParserAndFetcher {
         return root.toString(2)
     }
 
+    /**
+     * Turns a server's stored configuration into the one the core runs: the user's DNS, routing,
+     * IPv6 and QUIC settings, and the hardening in [XrayConfigHardening].
+     *
+     * Returns null when [baseJson] cannot be processed. Callers must treat that as "cannot
+     * connect": starting the core with a configuration that skipped this step would silently drop
+     * the user's privacy settings.
+     */
     fun applyRuntimeSettingsToXrayJson(
         baseJson: String,
         settings: AppSettingsState,
         hasGeoAssets: Boolean = false
-    ): String {
+    ): String? {
         return try {
             val root = JSONObject(baseJson)
 
-            val existingInbounds = root.optJSONArray("inbounds") ?: JSONArray()
-            val updatedInbounds = JSONArray()
-            var hasSocks = false
-            var hasTun = false
-            var hasHttp = false
-            for (i in 0 until existingInbounds.length()) {
-                val inbound = existingInbounds.optJSONObject(i) ?: continue
-                val proto = inbound.optString("protocol", "").lowercase()
-                if (proto == "tun") {
-                    if (settings.tunMode) {
-                        inbound.optJSONObject("settings")?.put("MTU", settings.mtu)
-                        updatedInbounds.put(inbound)
-                        hasTun = true
-                    }
-                } else {
-                    if (proto == "socks") hasSocks = true
-                    if (proto == "http") hasHttp = true
-                    updatedInbounds.put(inbound)
-                }
-            }
-            if (!hasSocks) {
-                updatedInbounds.put(
-                    JSONObject()
-                        .put("tag", "socks-in")
-                        .put("port", 10808)
-                        .put("listen", "127.0.0.1")
-                        .put("protocol", "socks")
-                        .put("settings", JSONObject().put("auth", "noauth").put("udp", true))
-                )
-            }
-            if (!settings.tunMode && !hasHttp) {
-                updatedInbounds.put(
-                    JSONObject()
-                        .put("tag", "http-in")
-                        .put("port", 10809)
-                        .put("listen", "127.0.0.1")
-                        .put("protocol", "http")
-                        .put("settings", JSONObject().put("allowTransparent", false))
-                )
-            }
-            if (settings.tunMode && !hasTun) {
-                updatedInbounds.put(
-                    JSONObject()
-                        .put("tag", "tun-in")
-                        .put("protocol", "tun")
-                        .put("settings", JSONObject().put("name", "xray0").put("MTU", settings.mtu).put("userLevel", 8))
-                        .put(
-                            "sniffing",
-                            JSONObject()
-                                .put("enabled", true)
-                                .put("destOverride", JSONArray().put("http").put("tls").put("quic"))
-                        )
-                )
-            }
-            root.put("inbounds", updatedInbounds)
+            XrayConfigHardening.hardenInPlace(root, tunMode = settings.tunMode, mtu = settings.mtu)
 
             val existingOutbounds = root.optJSONArray("outbounds") ?: JSONArray()
             val proxyOutbounds = mutableListOf<JSONObject>()
@@ -2763,7 +2759,7 @@ class V2RayParserAndFetcher {
 
             root.toString(2)
         } catch (_: Exception) {
-            baseJson
+            null
         }
     }
 
@@ -2831,7 +2827,8 @@ class V2RayParserAndFetcher {
         if (explicit != null) {
             return countryNameFromIsoCode(explicit) to explicit
         }
-        return "Resolving…" to "XX"
+        // "Resolving…" promises an answer that never comes when lookups are switched off.
+        return (if (PrivacySwitches.onlineLookups) "Resolving…" else UNKNOWN_LOCATION) to "XX"
     }
 
     private fun extractFlagEmojiIsoCode(text: String): String? {
@@ -2855,6 +2852,25 @@ class V2RayParserAndFetcher {
     }
 
     companion object {
+
+        /** Shown for a server whose location is not known and will not be looked up. */
+        const val UNKNOWN_LOCATION = "Unknown location"
+
+        /** True for an http:// link while plain-HTTP subscriptions are switched off. */
+        fun isBlockedPlainHttp(url: String): Boolean =
+            url.trim().startsWith("http://", ignoreCase = true) && !PrivacySwitches.plainHttpSubscriptions
+
+        /** The one place that decides whether a subscription link may be downloaded. */
+        internal fun requireUsableSubscriptionUrl(url: String) {
+            require(url.startsWith("https://", ignoreCase = true) || url.startsWith("http://", ignoreCase = true)) {
+                "Subscription link must start with https://"
+            }
+            if (isBlockedPlainHttp(url)) {
+                val host = url.substringAfter("://").substringBefore('/').substringBefore('?')
+                    .substringAfterLast('@').substringBefore(':').ifBlank { "the server" }
+                throw PlainHttpBlockedException(host)
+            }
+        }
 
         private const val REAL_PING_CONCURRENCY = 16
         private const val REAL_PING_TCP_PRECHECK_MS = 1000

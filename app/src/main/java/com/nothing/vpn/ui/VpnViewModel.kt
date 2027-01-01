@@ -19,10 +19,15 @@ import com.nothing.vpn.data.withMeta
 import com.nothing.vpn.data.VpnDatabase
 import com.nothing.vpn.data.VpnPreferencesStore
 import com.nothing.vpn.data.favoriteKey
+import com.nothing.vpn.vpn.ExitCheck
+import com.nothing.vpn.vpn.FailoverPolicy
+import com.nothing.vpn.vpn.NetworkIdentity
 import com.nothing.vpn.vpn.NothingJobScheduler
+import com.nothing.vpn.vpn.PlainHttpBlockedException
 import com.nothing.vpn.vpn.V2RayParserAndFetcher
 import com.nothing.vpn.vpn.XrayProbeResult
 import com.nothing.vpn.vpn.XrayVpnService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -180,6 +185,38 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         initialValue = null
     )
 
+    private val _exitCheck = MutableStateFlow<ExitCheck>(ExitCheck.NotRun)
+
+    /** The last answer to "which address do sites see through this server?". */
+    val exitCheck: StateFlow<ExitCheck> = _exitCheck.asStateFlow()
+    private var exitCheckJob: Job? = null
+
+    /** The configuration the core would run for [server]. */
+    fun resolveServerConfig(server: ServerEntity): String = fetcher.resolveConfigJson(server)
+
+    fun runExitCheck(server: ServerEntity) {
+        if (exitCheckJob?.isActive == true) return
+        exitCheckJob = viewModelScope.launch {
+            _exitCheck.value = ExitCheck.Running
+            val app = getApplication<Application>()
+            val networkKey = NetworkIdentity.current(app)
+            _exitCheck.value = try {
+                fetcher.runExitCheck(app, server, _settings.value, networkKey)
+            } catch (e: CancellationException) {
+                _exitCheck.value = ExitCheck.NotRun
+                throw e
+            } catch (_: Exception) {
+                ExitCheck.Done(
+                    serverKey = ExitCheck.serverKey(server),
+                    networkKey = networkKey,
+                    atMillis = System.currentTimeMillis(),
+                    ownAddresses = emptyList(),
+                    exitIp = ""
+                )
+            }
+        }
+    }
+
     private var autoUpdateJob: Job? = null
     private var ipRefreshJob: Job? = null
     private var connectJob: Job? = null
@@ -224,9 +261,12 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }.awaitAll()
                 }
-                val fastest = tested.filter { it.pingMs > 0 }.minByOrNull { it.pingMs }
+                // The app never picks an unencrypted server for someone who has an encrypted one.
+                val fastest = FailoverPolicy.fastest(tested, resolve = fetcher::resolveConfigJson)
                 if (fastest != null) {
                     onFastest(fastest)
+                } else if (FailoverPolicy.onlyUnencryptedAnswered(tested, resolve = fetcher::resolveConfigJson)) {
+                    showMessage("No encrypted server answered. Pick an unencrypted one yourself if you want.")
                 } else {
                     showMessage(offlineOr(MSG_NO_SERVERS_REACHABLE))
                 }
@@ -352,8 +392,9 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             val wasTunnelActive = _telemetry.value.isConnected || _telemetry.value.isConnecting
             val proxyPort = if (_telemetry.value.isConnected && !_settings.value.tunMode) 10808 else null
             val info = fetcher.fetchDevicePublicIpInfo(socksProxyPort = proxyPort)
+            val lookedUp = info !== com.nothing.vpn.vpn.PublicIpInfo.LOOKUPS_OFF
             _telemetry.update { prev ->
-                val savedPreIp = if (!wasTunnelActive && info.ip.isNotBlank() && !info.ip.equals("Detecting…", ignoreCase = true)) {
+                val savedPreIp = if (lookedUp && !wasTunnelActive && info.ip.isNotBlank() && !info.ip.equals("Detecting…", ignoreCase = true)) {
                     info.ip
                 } else {
                     prev.preConnectionIp
@@ -710,7 +751,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                                 _currentScreen.value = VpnScreen.SERVER_LIST
                                 _addServerRequest.value = AddServerRequest.SUBSCRIPTION
                             }
-                            showMessage(offlineOr("Couldn't fetch servers: ${error.message ?: "check subscription URL"}"))
+                            showMessage(fetchFailureMessage(error, "check subscription URL"))
                         }
                     }
                 )
@@ -748,6 +789,11 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
         if (isDirectServerInput(input)) {
             importFromTextOrClipboard(input)
+            return
+        }
+
+        if (V2RayParserAndFetcher.isBlockedPlainHttp(input)) {
+            showMessage(PlainHttpBlockedException.USER_MESSAGE)
             return
         }
 
@@ -800,7 +846,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     },
                     onFailure = { err ->
                         _addServerRequest.value = AddServerRequest.SUBSCRIPTION
-                        showMessage(offlineOr("Couldn't fetch servers: ${err.message ?: "unknown error"}"))
+                        showMessage(fetchFailureMessage(err, "unknown error"))
                     }
                 )
             } finally {
@@ -1256,8 +1302,12 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         var perAppChanged = false
         var routingChanged = false
         var latestSettings = _settings.value
+        var historyTurnedOff = false
+        var lookupsChanged = false
         _settings.update { current ->
             val updated = transform(current)
+            historyTurnedOff = current.usageHistoryEnabled && !updated.usageHistoryEnabled
+            lookupsChanged = current.onlineLookups != updated.onlineLookups
             subAutoUpdateChanged = updated.subAutoUpdate != current.subAutoUpdate ||
                 updated.updateIntervalLabel != current.updateIntervalLabel
             perAppChanged = updated.perAppProxyEnabled != current.perAppProxyEnabled ||
@@ -1282,6 +1332,9 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         if (subAutoUpdateChanged) {
             NothingJobScheduler.schedulePeriodicMaintenance(getApplication(), latestSettings)
         }
+        // Switching history off also erases what was recorded: "off" should leave nothing behind.
+        if (historyTurnedOff) com.nothing.vpn.data.UsageStore.clear(getApplication())
+        if (lookupsChanged) refreshRealPublicIp()
         if ((perAppChanged || routingChanged) && (_telemetry.value.isConnected || _telemetry.value.isConnecting)) {
             showMessage(
                 if (perAppChanged) "Reconnect to apply split tunneling"
@@ -1310,6 +1363,11 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         _snackbarMessage.value = msg
     }
 
+    /** Why a subscription could not be downloaded, in words that fit the banner. */
+    private fun fetchFailureMessage(error: Throwable, fallback: String): String =
+        if (error is PlainHttpBlockedException) PlainHttpBlockedException.USER_MESSAGE
+        else offlineOr("Couldn't fetch servers: ${error.message ?: fallback}")
+
     /** If the device itself is offline, say that instead of blaming the server. */
     private fun offlineOr(msg: String): String =
         if (hasInternet(getApplication<Application>())) msg else MSG_NO_INTERNET
@@ -1323,6 +1381,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             val currentSettings = _settings.value
             val baseJson = fetcher.resolveConfigJson(server)
             val xrayJson = fetcher.applyRuntimeSettingsToXrayJson(baseJson, currentSettings)
+                ?: error("this server's configuration is not valid")
             val intent = XrayVpnService.connectIntent(ctx, server, currentSettings, xrayJson)
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
                 ctx.startForegroundService(intent)

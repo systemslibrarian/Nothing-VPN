@@ -133,7 +133,7 @@ internal fun FeatureHero(icon: ImageVector, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun FeatureCard(
+internal fun FeatureCard(
     modifier: Modifier = Modifier,
     contentPadding: Dp = NothingSpace.Lg,
     content: @Composable () -> Unit
@@ -259,7 +259,7 @@ private fun Context.strictPrivateDnsActive(): Boolean {
 }
 
 @Composable
-private fun rememberPrivateDnsActive(): Boolean {
+internal fun rememberPrivateDnsActive(): Boolean {
     val ctx = LocalContext.current
     var active by remember { mutableStateOf(ctx.strictPrivateDnsActive()) }
     DisposableEffect(ctx) {
@@ -579,7 +579,38 @@ internal fun fmtDuration(ms: Long): String {
 }
 
 @Composable
-internal fun UsageHistoryPage() {
+internal fun UsageHistoryPage(enabled: Boolean, onEnable: () -> Unit) {
+    if (!enabled) {
+        // History is opt-in: until the user turns it on, nothing about a session is written down.
+        FeatureHero(UsageHistoryIcon)
+        Spacer(Modifier.height(NothingSpace.Md))
+        DetailDescription(
+            "Connection history is off. Nothing about your sessions is written to this phone's storage."
+        )
+        FeatureCard(modifier = Modifier.padding(vertical = NothingSpace.Sm)) {
+            Text(text = "Keep a history on this phone?", style = NothingText.Body, color = NothingInk)
+            Spacer(Modifier.height(NothingSpace.Xs))
+            Text(
+                text = "When it is on, the app records when you connected, the server's name and how much data " +
+                    "was used: up to 100 sessions and 90 days of totals. It stays on this phone, unencrypted, " +
+                    "and is never sent anywhere. Turning it off again erases it.",
+                fontFamily = NothingMonoFamily,
+                fontSize = NothingType.Micro,
+                letterSpacing = NothingTracking.Micro,
+                lineHeight = NothingLineHeight.Micro,
+                color = NothingInkSecondary
+            )
+            Spacer(Modifier.height(NothingSpace.Md))
+            FeatureButton(
+                label = "Turn on history",
+                onClick = onEnable,
+                modifier = Modifier.fillMaxWidth(),
+                testTag = "btn_enable_usage_history"
+            )
+        }
+        return
+    }
+
     val ctx = LocalContext.current
     var version by remember { mutableIntStateOf(0) }
     var accessVersion by remember { mutableIntStateOf(0) }
@@ -761,6 +792,11 @@ internal fun UsageHistoryPage() {
                 .testTag("btn_clear_usage_history")
         )
     }
+
+    FeatureCaption(
+        "Kept on this phone only, unencrypted. To stop recording and erase it, turn off Connection history " +
+            "in Privacy Center."
+    )
 }
 
 @Composable

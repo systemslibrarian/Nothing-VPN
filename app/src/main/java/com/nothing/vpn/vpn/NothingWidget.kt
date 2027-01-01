@@ -7,6 +7,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.widget.RemoteViews
@@ -44,6 +45,8 @@ class NothingWidget : AppWidgetProvider() {
         }.getOrDefault(0)
 
         fun requestPin(context: Context): Boolean {
+            // Pinning a widget from inside the app only exists on Android 8.0 and later.
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
             val manager = AppWidgetManager.getInstance(context)
             return manager.isRequestPinAppWidgetSupported && runCatching {
                 manager.requestPinAppWidget(ComponentName(context, NothingWidget::class.java), null, null)

@@ -4,18 +4,24 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import com.nothing.vpn.data.AppSettingsState
+import com.nothing.vpn.data.PrivacySwitches
 import com.nothing.vpn.data.ServerEntity
 import com.nothing.vpn.data.SubscriptionEntity
 import com.nothing.vpn.data.VpnPreferencesStore
+import com.nothing.vpn.vpn.NetworkPolicy.withPrivacyPolicy
 import libv2ray.CoreCallbackHandler
 import libv2ray.Libv2ray
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.Inet6Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.ServerSocket
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 import kotlin.math.ln
 import kotlin.random.Random
@@ -100,6 +106,9 @@ object BetaSourceScorer {
     }
 }
 
+/** What a lookup service saw: an address and where it is. */
+data class ExitInfo(val ip: String, val country: String, val countryCode: String)
+
 object ThroughputProbe {
 
     private const val PROBE_URL = "https://speed.cloudflare.com/__down?bytes=1500000"
@@ -128,6 +137,8 @@ object ThroughputProbe {
         val key = currentNetworkKey(context)
         val cached = store.loadBaselineSpeed(key)
         if (cached > 0.0) return cached
+        // The baseline is a download straight from this phone, outside any tunnel.
+        if (!PrivacySwitches.onlineLookups) return 0.0
 
         val measured = measureSingleStreamMbps(socksPort = null)
         if (measured > 0.0) {
@@ -145,7 +156,7 @@ object ThroughputProbe {
         val socksPort = findFreePort() ?: return 0.0
         val baseJson = parser.resolveConfigJson(server)
         val socksConfig = buildSocksProbeConfig(
-            baseJson = parser.applyRuntimeSettingsToXrayJson(baseJson, settings.copy(tunMode = false)),
+            baseJson = parser.applyRuntimeSettingsToXrayJson(baseJson, settings.copy(tunMode = false)) ?: return 0.0,
             socksPort = socksPort
         ) ?: return 0.0
 
@@ -178,15 +189,32 @@ object ThroughputProbe {
         }
     }
 
+    /** The country a server's traffic comes out in, as a name and a two-letter code. */
     fun measureExitGeo(
         server: ServerEntity,
         parser: V2RayParserAndFetcher,
         settings: AppSettingsState
     ): Pair<String, String>? {
+        if (!PrivacySwitches.onlineLookups) return null
+        return probeExit(server, parser, settings, userInitiated = false)
+            ?.takeIf { it.countryCode.length == 2 && it.countryCode != "XX" }
+            ?.let { it.country to it.countryCode }
+    }
+
+    /**
+     * Starts a short-lived core for [server] and asks a lookup service, through it, which address
+     * and country it sees. Null when nothing came back.
+     */
+    internal fun probeExit(
+        server: ServerEntity,
+        parser: V2RayParserAndFetcher,
+        settings: AppSettingsState,
+        userInitiated: Boolean
+    ): ExitInfo? {
         val socksPort = findFreePort() ?: return null
         val baseJson = parser.resolveConfigJson(server)
         val socksConfig = buildSocksProbeConfig(
-            baseJson = parser.applyRuntimeSettingsToXrayJson(baseJson, settings.copy(tunMode = false)),
+            baseJson = parser.applyRuntimeSettingsToXrayJson(baseJson, settings.copy(tunMode = false)) ?: return null,
             socksPort = socksPort
         ) ?: return null
 
@@ -209,28 +237,13 @@ object ThroughputProbe {
             }
             if (!controller.isRunning) return null
             val client = OkHttpClient.Builder()
+                .withPrivacyPolicy()
                 .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", socksPort)))
                 .connectTimeout(5, TimeUnit.SECONDS)
                 .readTimeout(5, TimeUnit.SECONDS)
                 .callTimeout(8, TimeUnit.SECONDS)
                 .build()
-            for (url in listOf("https://ipwho.is/", "https://api.ip.sb/geoip")) {
-                try {
-                    client.newCall(Request.Builder().url(url).header("Accept", "application/json").build())
-                        .execute().use { resp ->
-                            if (!resp.isSuccessful) return@use
-                            val json = JSONObject(resp.body?.string().orEmpty())
-                            if (json.optBoolean("success", true)) {
-                                val code = json.optString("country_code", "").uppercase().trim()
-                                if (code.length == 2 && code != "XX") {
-                                    return json.optString("country", "").trim() to code
-                                }
-                            }
-                        }
-                } catch (_: Exception) {
-                }
-            }
-            null
+            lookupOwnAddress(client, userInitiated)
         } catch (_: Throwable) {
             null
         } finally {
@@ -241,8 +254,58 @@ object ThroughputProbe {
         }
     }
 
+    /**
+     * Asks a lookup service which address it sees for [client], which may go through a proxy.
+     * [userInitiated] lets the request through when automatic lookups are switched off.
+     */
+    /** Resolves names to one kind of address only, so a lookup reports that kind of public address. */
+    private class FamilyDns(private val ipv6: Boolean) : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            val matching = Dns.SYSTEM.lookup(hostname).filter { (it is Inet6Address) == ipv6 }
+            if (matching.isEmpty()) throw UnknownHostException("$hostname has no ${if (ipv6) "IPv6" else "IPv4"} address")
+            return matching
+        }
+    }
+
+    private val ipv4Only: Dns = FamilyDns(ipv6 = false)
+    private val ipv6Only: Dns = FamilyDns(ipv6 = true)
+
+    /**
+     * This phone's own public addresses: its IPv4 address and, where it has one, its IPv6 address.
+     * Both are needed because a server can show either kind, and only like can be compared with like.
+     */
+    internal fun lookupOwnAddresses(client: OkHttpClient): List<String> =
+        listOf(ipv4Only, ipv6Only)
+            .mapNotNull { dns -> lookupOwnAddress(client.newBuilder().dns(dns).build())?.ip }
+            .distinct()
+
+    internal fun lookupOwnAddress(client: OkHttpClient, userInitiated: Boolean = true): ExitInfo? {
+        for (url in listOf("https://ipwho.is/", "https://api.ip.sb/geoip")) {
+            try {
+                val request = Request.Builder().url(url).header("Accept", "application/json")
+                if (userInitiated) request.tag(UserInitiatedLookup::class.java, UserInitiatedLookup)
+                client.newCall(request.build()).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val json = JSONObject(resp.body?.string().orEmpty())
+                    if (!json.optBoolean("success", true)) return@use
+                    val ip = json.optString("ip", "").trim()
+                    if (ip.isNotEmpty()) {
+                        return ExitInfo(
+                            ip = ip,
+                            country = json.optString("country", "").trim(),
+                            countryCode = json.optString("country_code", "").uppercase().trim()
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return null
+    }
+
     internal fun measureSingleStreamMbps(socksPort: Int?): Double {
         val builder = OkHttpClient.Builder()
+            .withPrivacyPolicy()
             .connectTimeout(4, TimeUnit.SECONDS)
             .readTimeout(5, TimeUnit.SECONDS)
             .callTimeout(MAX_PROBE_MILLIS + 1500L, TimeUnit.MILLISECONDS)

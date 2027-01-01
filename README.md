@@ -10,17 +10,23 @@
 
 # Nothing VPN
 
-A free, open-source VPN app for Android with a clean, minimal design.
+A free VPN app for Android with a clean, minimal design and public source code.
 
 Nothing VPN connects your phone to VPN servers you provide, such as a subscription link from your provider. It keeps your traffic private on public Wi-Fi and helps you reach blocked sites and apps.
+
+It is built to show its work. There is no account, no backend and no tracking, and the app tells you what it knows about your connection and how it knows it.
+
+> **Licence needed.** This project does not have a licence yet, so its code cannot legally be reused or redistributed. See [Licence](#licence) for a request to the maintainer.
 
 ## Features
 
 - One-tap connect, with an option to pick the fastest server automatically
 - Add servers by subscription link, pasted link, QR code or file
-- Kill switch, ad and tracker blocking, custom DNS
+- **Privacy Center**: every protection on one page, each labelled with where the answer comes from (Android, your settings, the server's configuration, how the app is built, or a test)
+- **Server protection**: how each server's link is encrypted, worked out from its actual configuration, with a warning on any server that does not encrypt the tunnel
+- Kill switch through Android's Always-on VPN, ad and tracker blocking, custom DNS
 - Choose which apps use the VPN (split tunneling)
-- Usage history, home-screen widget and quick-settings tile
+- Usage history (off unless you turn it on), home-screen widget and quick-settings tile
 - Light, dark and OLED-black themes
 
 Supported server types: VLESS, VMess, Trojan, Shadowsocks, Hysteria2, WireGuard and SOCKS.
@@ -44,9 +50,20 @@ Requires Android 7.0 or newer.
 
 > **Note:** Free public servers are run by strangers. Don't use them for banking, passwords or anything sensitive. Use a server you trust.
 
+## Privacy and security
+
+- **No account, no backend, no analytics, no ads.** The app talks to your servers and to a short, documented list of services.
+- **One switch for maximum privacy.** Settings › Privacy Center › *Switch to maximum privacy* turns off every optional lookup and anything that weakens the tunnel, and lists what it will change first.
+- **Honest status.** The app is kept out of its own tunnel, so it cannot run a leak test from the inside, and it does not pretend to. A line says *Passed* only when a test produced that result.
+- **Certificates are always checked.** A server link that asks to skip the check is imported with the check left on.
+- **No silent downgrade.** The app never picks an unencrypted server for you while you have an encrypted one.
+- **Your server can see your traffic.** That is true of every VPN. Use one you trust.
+
+Details: [PRIVACY.md](PRIVACY.md) lists everything the app stores and every host it contacts. [SECURITY.md](SECURITY.md) covers the threat model, how to check a release and how to report a vulnerability.
+
 ## Build from source
 
-You need JDK 21 and the Android SDK.
+You need JDK 21 and the Android SDK. Python 3 is used once to generate the world map.
 
 ```bash
 git clone https://github.com/SyedTahseen/Nothing-VPN.git
@@ -54,17 +71,55 @@ cd Nothing-VPN
 ./gradlew assembleDebug
 ```
 
-The APK is created in `app/build/outputs/apk/`. Run the tests with `./gradlew testDebugUnitTest`.
+The APK is created in `app/build/outputs/apk/`. Run the tests with `./gradlew testDebugUnitTest` and lint with `./gradlew lintDebug`.
 
-Pushing a version tag such as `v1.1` builds and publishes a release automatically through GitHub Actions.
+The first build downloads the Xray core and the map data at pinned versions and checks each against a SHA-256 stored in this repository. The build stops if either does not match.
+
+To build a signed release, set `KEYSTORE_PATH`, `STORE_PASSWORD`, `KEY_ALIAS` and `KEY_PASSWORD`, then run `./gradlew assembleRelease`. Without them the release build is signed with a debug key, which is fine for testing and must not be published.
+
+Pushing a version tag such as `v1.4` builds and publishes a release through GitHub Actions. The workflow needs the signing secrets described at the top of `.github/workflows/android.yml` and refuses to publish a debug-signed build.
+
+Root mode, which runs the core as root, is left out of every build unless you add `-ProotMode=true`.
 
 ## Contributing
 
-Found a bug or have an idea? [Open an issue](https://github.com/SyedTahseen/Nothing-VPN/issues), or fork the repo and send a pull request.
+Found a bug or have an idea? [Open an issue](https://github.com/SyedTahseen/Nothing-VPN/issues), or fork the repo and send a pull request. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build, test and what the tests enforce. Report security problems privately, as described in [SECURITY.md](SECURITY.md).
 
 ## Credits
 
 Built with [Xray-core](https://github.com/XTLS/Xray-core) and [AndroidLibXrayLite](https://github.com/2dust/AndroidLibXrayLite). Map data from [Natural Earth](https://www.naturalearthdata.com/). Fonts: Geist and Doto, under the SIL Open Font License.
+
+Every bundled component and its licence is listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and in the app under Settings › Third-party notices.
+
+## Licence
+
+**This project does not have a licence yet, and it needs one.**
+
+No licence has been published for this project's own code. Until one is, every right stays with the author. You can read the code and fork it on GitHub, but the usual open-source permissions to copy, change, build on and redistribute it have not been granted. That holds back contributors, anyone who wants to rebuild the app to check it, and stores such as F-Droid, which only accept licensed software. The bundled components keep their own licences.
+
+### A request to the maintainer
+
+Please add a `LICENSE` file to the root of the repository. On GitHub, choose **Add file › Create new file**, type `LICENSE` as the name, then use **Choose a license template**.
+
+Only the author can make this choice. A few things bear on it (this is not legal advice):
+
+- **What the app already ships with.** AndroidLibXrayLite is LGPL-3.0, Xray-core is MPL-2.0, and the routing data packaged with the core is GPL-3.0 and CC-BY-SA-4.0. Those licences apply whatever is chosen. The full list is in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- **GPL-3.0 is the straightforward fit.** It is generally regarded as compatible with everything above and with the Apache-2.0 libraries the app uses, and comparable Xray clients such as v2rayNG use it. Modified versions have to stay open.
+- **A permissive licence, such as Apache-2.0 or MIT,** lets others reuse the app's own code with fewer conditions. The LGPL and GPL components would still carry their own obligations, which would need a closer look.
+
+Once a licence is chosen, this section should name it.
+
+## Next steps
+
+What is still open, most important first:
+
+1. **Choose a licence.** See [Licence](#licence). Publishing and packaging the app depend on it.
+2. **Run the release workflow for the first time.** It has been checked locally but has not run on GitHub yet. Add the signing secrets listed at the top of `.github/workflows/android.yml`, push a version tag, and confirm the published files verify as [SECURITY.md](SECURITY.md) describes.
+3. **Turn on private vulnerability reporting** in the repository's settings, under Code security. [SECURITY.md](SECURITY.md) asks reporters to use it.
+4. **Test on real phones with real servers.** Work through [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md) with one server of each type. The newest changes have so far been exercised on an emulator through a local SOCKS proxy.
+5. **Decide the default for online lookups.** They are on by default and can be switched off in Privacy Center. Off by default would be more private, at the cost of an emptier home screen and map until they are turned on.
+6. **Work through the engineering backlog.** Encrypt saved server credentials with the Android Keystore. Move the interface text into string resources so the app can be translated. Split the largest source files. Add Gradle dependency verification. Check the new pages with a screen reader.
+7. **Decide on the name.** The app is not affiliated with Nothing Technology Limited, and a name of its own would avoid confusion.
 
 ## Disclaimer
 

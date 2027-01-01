@@ -1,13 +1,27 @@
 #!/usr/bin/env python3
+"""Builds app/src/main/assets/world.bin (the offline world map) from Natural Earth borders.
+
+The source data is pinned to a Natural Earth release and checked against a known SHA-256,
+so the asset is reproducible and a tampered download is rejected.
+"""
 import argparse
+import hashlib
 import json
 import os
 import struct
 import sys
 import urllib.request
 
-URL = ("https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/"
+# Natural Earth release the map is built from. To move to a newer release, change the tag,
+# run with --print-sha256 and paste the new values below.
+NE_TAG = "v5.1.2"
+URL = ("https://raw.githubusercontent.com/nvkelso/natural-earth-vector/" + NE_TAG + "/"
        "geojson/ne_{scale}m_admin_0_countries.geojson")
+SHA256 = {
+    "10": "239eec57ac17f100a11e2536cffc56752c318b50ae765b0918ff7aab4ce8f255",
+    "50": "3e458fc036ad0a66411f2c1e6cac49c5d7bfb81cb1123bc513b22511a2b7fdeb",
+    "110": "6866c877d39cba9c357620878839b336d569f8c662d3cfab4cb1dbe2d39c977f",
+}
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app", "src", "main", "assets", "world.bin")
 Q = 100
 MIN_SPAN = 4
@@ -44,15 +58,26 @@ def main():
     ap.add_argument("--scale", default="50", choices=["10", "50", "110"])
     ap.add_argument("--out", default=OUT)
     ap.add_argument("--min-countries", type=int, default=100, help="sanity check")
+    ap.add_argument("--print-sha256", action="store_true",
+                    help="download, print the SHA-256 of the source data and exit (for updating NE_TAG)")
     a = ap.parse_args()
 
     if a.src:
-        data = json.load(open(a.src, encoding="utf-8"))
+        with open(a.src, encoding="utf-8") as f:
+            data = json.load(f)
     else:
         url = URL.format(scale=a.scale)
         print("Downloading", url)
         with urllib.request.urlopen(url, timeout=60) as r:
-            data = json.loads(r.read().decode("utf-8"))
+            raw = r.read()
+        digest = hashlib.sha256(raw).hexdigest()
+        if a.print_sha256:
+            print(digest)
+            return
+        if digest != SHA256[a.scale]:
+            sys.exit("ERROR: checksum mismatch for %s\n  expected %s\n  got      %s\n"
+                     "Refusing to build the map from unexpected data." % (url, SHA256[a.scale], digest))
+        data = json.loads(raw.decode("utf-8"))
 
     countries = []
     for f in data["features"]:

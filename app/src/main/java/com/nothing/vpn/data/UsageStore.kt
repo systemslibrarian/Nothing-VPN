@@ -28,8 +28,18 @@ object UsageStore {
     private fun dayKey(ms: Long = System.currentTimeMillis()): String =
         SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(ms))
 
+    /** True when an earlier session left history behind. */
+    @Synchronized
+    fun hasStoredData(ctx: Context): Boolean {
+        val p = prefs(ctx)
+        val days = p.getString("days", null).orEmpty()
+        val sessions = p.getString("sessions", null).orEmpty()
+        return (days.isNotBlank() && days != "{}") || (sessions.isNotBlank() && sessions != "[]")
+    }
+
     @Synchronized
     fun addToday(ctx: Context, up: Long, down: Long) {
+        if (!PrivacySwitches.usageHistory) return
         if (up <= 0 && down <= 0) return
         val p = prefs(ctx)
         val j = runCatching { JSONObject(p.getString("days", "{}") ?: "{}") }.getOrDefault(JSONObject())
@@ -67,6 +77,7 @@ object UsageStore {
 
     @Synchronized
     fun saveSession(ctx: Context, s: UsageSession) {
+        if (!PrivacySwitches.usageHistory) return
         if (s.end <= s.start) return
         val p = prefs(ctx)
         val arr = runCatching { JSONArray(p.getString("sessions", "[]") ?: "[]") }.getOrDefault(JSONArray())

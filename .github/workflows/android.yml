@@ -1,16 +1,26 @@
 name: Android
 
 # One workflow for everything:
-#   - push / pull request  -> run tests and build every APK + AAB (download from the run page)
-#   - push a tag like v1.1 -> same, then publish a GitHub Release
+#   - push / pull request   -> run tests and lint, build every APK + AAB (download from the run page)
+#   - push a tag like v1.1  -> same, then publish a GitHub Release
 #   - Run workflow (manual) -> type a version like v1.1 to release, or leave it empty to just build
 #
-# Signing: if the keystore secrets below exist the build is signed with your release key,
-# otherwise it is signed with a throw-away debug key.
-#   KEYSTORE_BASE64   base64 of your .jks / .keystore file   (e.g. `base64 -w0 release.jks`)
-#   STORE_PASSWORD    keystore password
-#   KEY_ALIAS         key alias (defaults to "upload")
-#   KEY_PASSWORD      key password (defaults to STORE_PASSWORD)
+# Signing
+#   Branch and pull-request builds are signed with a throw-away debug key made for that run.
+#   A release is only published when it is signed with your release key. If the secrets below are
+#   missing, the release run stops with an error instead of publishing a debug-signed build.
+#     KEYSTORE_BASE64   base64 of your .jks / .keystore file   (e.g. `base64 -w0 release.jks`)
+#     STORE_PASSWORD    keystore password
+#     KEY_ALIAS         key alias (defaults to "upload")
+#     KEY_PASSWORD      key password (defaults to STORE_PASSWORD)
+#   The release key is only handed to the two Gradle commands that build a release, never to tests,
+#   lint or pull-request builds.
+#
+# Supply chain
+#   - Every action is pinned to a full commit SHA (Dependabot keeps the pins current).
+#   - The workflow token is read-only; only the release job may write, and it runs no build code.
+#   - Release builds do not restore any cache.
+#   - libv2ray.aar and the map data are checked against SHA-256 values stored in this repository.
 
 on:
   push:
@@ -31,42 +41,28 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: android-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
 
-env:
-  LIBV2RAY_VERSION: v26.10.31
-
 jobs:
   build:
-    name: Test, build and release
+    name: Test and build
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+      release: ${{ steps.ver.outputs.release }}
+      prerelease: ${{ steps.ver.outputs.prerelease }}
+      cert_sha256: ${{ steps.verify_signature.outputs.cert_sha256 }}
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
-
-      - name: Set up JDK 21
-        uses: actions/setup-java@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          distribution: temurin
-          java-version: "21"
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v6
-        with:
-          cache-provider: basic
-
-      - name: Accept Android SDK licenses
-        run: |
-          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          if [ -n "$SDK_ROOT" ] && [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
-            yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
-          fi
+          persist-credentials: false
 
       # ------------------------------------------------------------------ version
       - name: Work out the version
@@ -125,61 +121,85 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Version name: $NAME | version code: $CODE | release: $RELEASE | pre-release: $PRE"
 
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      # Also validates the checked-in Gradle wrapper jar. Release builds start from a cold cache.
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-provider: basic
+          cache-disabled: ${{ steps.ver.outputs.release == 'true' }}
+
+      - name: Accept Android SDK licenses
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          if [ -n "$SDK_ROOT" ] && [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          fi
+
       # ------------------------------------------------------------------ signing
       - name: Prepare signing keys
         id: signing
         shell: bash
         env:
-          KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 || secrets.RELEASE_KEYSTORE_BASE64 }}
-          STORE_PASS: ${{ secrets.STORE_PASSWORD || secrets.RELEASE_STORE_PASSWORD }}
-          KEY_ALIAS_VAL: ${{ secrets.KEY_ALIAS || secrets.RELEASE_KEY_ALIAS }}
-          KEY_PASS: ${{ secrets.KEY_PASSWORD || secrets.RELEASE_KEY_PASSWORD }}
+          IS_RELEASE: ${{ steps.ver.outputs.release }}
+          KEYSTORE_B64: ${{ steps.ver.outputs.release == 'true' && (secrets.KEYSTORE_BASE64 || secrets.RELEASE_KEYSTORE_BASE64) || '' }}
+          STORE_PASS: ${{ steps.ver.outputs.release == 'true' && (secrets.STORE_PASSWORD || secrets.RELEASE_STORE_PASSWORD) || '' }}
         run: |
           set -euo pipefail
 
-          # Debug key: always created, used when no release key is available (and by unit tests).
+          # Throw-away debug key for this run. Signs branch and pull-request builds.
           keytool -genkeypair -noprompt \
             -keystore debug.keystore -storepass android \
             -alias androiddebugkey -keypass android \
             -keyalg RSA -keysize 2048 -validity 10000 \
             -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
 
-          if [ -n "${KEYSTORE_B64:-}" ] && [ -n "${STORE_PASS:-}" ]; then
-            printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 --decode > "$RUNNER_TEMP/release.keystore"
-            echo "::add-mask::$STORE_PASS"
-            {
-              echo "KEYSTORE_PATH=$RUNNER_TEMP/release.keystore"
-              echo "STORE_PASSWORD=$STORE_PASS"
-              echo "KEY_ALIAS=${KEY_ALIAS_VAL:-upload}"
-              echo "KEY_PASSWORD=${KEY_PASS:-$STORE_PASS}"
-            } >> "$GITHUB_ENV"
-            echo "mode=release" >> "$GITHUB_OUTPUT"
-            echo "Signing with the release keystore."
-          else
+          if [ "$IS_RELEASE" != "true" ]; then
             echo "mode=debug" >> "$GITHUB_OUTPUT"
-            echo "No release keystore secrets found. Signing with the debug key."
+            echo "Not a release: signing with a throw-away debug key."
+            exit 0
           fi
 
+          if [ -z "${KEYSTORE_B64:-}" ] || [ -z "${STORE_PASS:-}" ]; then
+            echo "::error title=No release signing key::A release must be signed with your release key, not a throw-away debug key (users could never update it). Add the KEYSTORE_BASE64 and STORE_PASSWORD repository secrets (optionally KEY_ALIAS and KEY_PASSWORD), then run the release again."
+            exit 1
+          fi
+
+          printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 --decode > "$RUNNER_TEMP/release.keystore"
+          echo "mode=release" >> "$GITHUB_OUTPUT"
+          echo "Signing with the release keystore."
+
       # ------------------------------------------------------------------ caches / assets
+      # The build verifies this file against the SHA-256 in gradle.properties, so a stale or
+      # tampered cache entry is simply downloaded again.
       - name: Cache libv2ray.aar
-        uses: actions/cache@v4
+        if: steps.ver.outputs.release != 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: app/libs/libv2ray.aar
-          key: libv2ray-${{ env.LIBV2RAY_VERSION }}
+          key: libv2ray-${{ hashFiles('gradle.properties') }}
 
       - name: Cache Robolectric jars
-        uses: actions/cache@v4
+        if: steps.ver.outputs.release != 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.m2/repository/org/robolectric
           key: robolectric-${{ hashFiles('gradle/libs.versions.toml') }}
 
       - name: Cache world map asset
         id: mapcache
-        uses: actions/cache@v4
+        if: steps.ver.outputs.release != 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: app/src/main/assets/world.bin
           key: world-bin-${{ hashFiles('scripts/build-map.py') }}
 
+      # Fails the run if the Natural Earth download does not match its pinned SHA-256.
       - name: Build world map asset (Natural Earth borders)
         if: steps.mapcache.outputs.cache-hit != 'true'
         run: |
@@ -187,30 +207,52 @@ jobs:
 
       # ------------------------------------------------------------------ test + build
       - name: Run unit tests
-        run: |
-          chmod +x ./gradlew
-          ./gradlew :app:testDebugUnitTest --stacktrace
+        run: ./gradlew :app:testDebugUnitTest --stacktrace
 
-      - name: Build APKs (arm64-v8a, armeabi-v7a, universal)
+      - name: Run Android lint
+        run: ./gradlew :app:lintDebug --stacktrace
+
+      - name: Upload lint report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lint-report
+          path: app/build/reports/lint-results-debug.html
+          retention-days: 14
+          if-no-files-found: ignore
+
+      # Two Gradle runs on purpose: Android Gradle Plugin can't build split APKs and an AAB together.
+      # These are the only commands that can see the release key.
+      - name: Build APKs (arm64-v8a, armeabi-v7a, universal) and AAB
+        shell: bash
+        env:
+          VERSION_NAME: ${{ steps.ver.outputs.name }}
+          VERSION_CODE: ${{ steps.ver.outputs.code }}
+          KEYSTORE_PATH: ${{ steps.signing.outputs.mode == 'release' && format('{0}/release.keystore', runner.temp) || '' }}
+          STORE_PASSWORD: ${{ steps.signing.outputs.mode == 'release' && (secrets.STORE_PASSWORD || secrets.RELEASE_STORE_PASSWORD) || '' }}
+          KEY_ALIAS: ${{ steps.signing.outputs.mode == 'release' && (secrets.KEY_ALIAS || secrets.RELEASE_KEY_ALIAS || 'upload') || '' }}
+          KEY_PASSWORD: ${{ steps.signing.outputs.mode == 'release' && (secrets.KEY_PASSWORD || secrets.RELEASE_KEY_PASSWORD || secrets.STORE_PASSWORD || secrets.RELEASE_STORE_PASSWORD) || '' }}
         run: |
+          set -euo pipefail
           ./gradlew :app:assembleRelease \
-            -PappVersionName="${{ steps.ver.outputs.name }}" \
-            -PappVersionCode="${{ steps.ver.outputs.code }}" \
+            -PappVersionName="$VERSION_NAME" \
+            -PappVersionCode="$VERSION_CODE" \
+            --stacktrace
+          ./gradlew :app:bundleRelease \
+            -PappVersionName="$VERSION_NAME" \
+            -PappVersionCode="$VERSION_CODE" \
             --stacktrace
 
-      # Separate run on purpose: Android Gradle Plugin can't build split APKs and an AAB together.
-      - name: Build AAB
-        run: |
-          ./gradlew :app:bundleRelease \
-            -PappVersionName="${{ steps.ver.outputs.name }}" \
-            -PappVersionCode="${{ steps.ver.outputs.code }}" \
-            --stacktrace
+      - name: Remove signing files
+        if: always()
+        run: rm -f debug.keystore "$RUNNER_TEMP/release.keystore"
 
       - name: Collect and rename outputs
         id: files
         shell: bash
         env:
           LABEL: ${{ steps.ver.outputs.label }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -218,35 +260,69 @@ jobs:
           ls -lh "$APK_DIR" app/build/outputs/bundle/release
 
           pick() {
-            local abi="$1" f
-            f=$(ls "$APK_DIR"/*"$abi"*.apk 2>/dev/null | head -n 1 || true)
-            if [ -z "$f" ]; then echo "::error::No $abi APK was produced."; exit 1; fi
-            cp "$f" "dist/NothingVPN-$LABEL-$abi.apk"
+            local abi="$1" matches
+            matches=("$APK_DIR"/*"$abi"*.apk)
+            if [ ! -e "${matches[0]}" ]; then echo "::error::No $abi APK was produced."; exit 1; fi
+            cp "${matches[0]}" "dist/NothingVPN-$LABEL-$abi.apk"
           }
           pick arm64-v8a
           pick armeabi-v7a
           pick universal
 
-          AAB=$(ls app/build/outputs/bundle/release/*.aab 2>/dev/null | head -n 1 || true)
-          if [ -z "$AAB" ]; then echo "::error::No AAB was produced."; exit 1; fi
-          cp "$AAB" "dist/NothingVPN-$LABEL.aab"
+          aabs=(app/build/outputs/bundle/release/*.aab)
+          if [ ! -e "${aabs[0]}" ]; then echo "::error::No AAB was produced."; exit 1; fi
+          cp "${aabs[0]}" "dist/NothingVPN-$LABEL.aab"
 
-          (cd dist && sha256sum *.apk *.aab > SHA256SUMS.txt)
+          (cd dist && sha256sum -- *.apk *.aab > SHA256SUMS.txt)
           ls -lh dist
 
           {
             echo "### Nothing VPN \`$LABEL\`"
             echo ""
-            echo "Signed with: **${{ steps.signing.outputs.mode }}** key"
+            echo "Signed with: **$SIGNING_MODE** key"
             echo ""
             echo "| File | Size |"
             echo "| --- | --- |"
             for f in dist/*; do echo "| \`$(basename "$f")\` | $(du -h "$f" | cut -f1) |"; done
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # Last line of defence: look at the signature that is actually inside the files.
+      - name: Check that the release is not debug-signed
+        id: verify_signature
+        if: steps.ver.outputs.release == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          APKSIGNER=$(find "$SDK_ROOT/build-tools" -mindepth 2 -maxdepth 2 -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner was not found in the Android SDK, so the release signature cannot be checked."
+            exit 1
+          fi
+          CERT_SHA256=""
+          for apk in dist/*.apk; do
+            CERTS=$("$APKSIGNER" verify --print-certs "$apk")
+            if grep -q 'CN=Android Debug' <<<"$CERTS"; then
+              echo "::error::$(basename "$apk") is signed with a debug key. Refusing to publish it."
+              exit 1
+            fi
+            THIS=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' <<<"$CERTS" | head -n 1)
+            if [ -z "$THIS" ]; then
+              echo "::error::Could not read the signing certificate of $(basename "$apk")."
+              exit 1
+            fi
+            if [ -n "$CERT_SHA256" ] && [ "$THIS" != "$CERT_SHA256" ]; then
+              echo "::error::The APKs are not all signed with the same certificate."
+              exit 1
+            fi
+            CERT_SHA256="$THIS"
+          done
+          echo "cert_sha256=$CERT_SHA256" >> "$GITHUB_OUTPUT"
+          echo "Signing certificate SHA-256: $CERT_SHA256"
+
       # Each file is uploaded on its own and NOT zipped, so you can download it straight from the run page.
       - name: Upload arm64-v8a APK
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: dist/NothingVPN-${{ steps.ver.outputs.label }}-arm64-v8a.apk
           archive: false
@@ -254,7 +330,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload armeabi-v7a APK
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: dist/NothingVPN-${{ steps.ver.outputs.label }}-armeabi-v7a.apk
           archive: false
@@ -262,7 +338,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload universal APK
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: dist/NothingVPN-${{ steps.ver.outputs.label }}-universal.apk
           archive: false
@@ -270,7 +346,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload AAB
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: dist/NothingVPN-${{ steps.ver.outputs.label }}.aab
           archive: false
@@ -278,20 +354,63 @@ jobs:
           if-no-files-found: error
 
       - name: Upload checksums
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: dist/SHA256SUMS.txt
           archive: false
           retention-days: 30
           if-no-files-found: error
 
-      # ------------------------------------------------------------------ release
-      - name: Write release notes
+      # Everything the release job needs, in one artifact.
+      - name: Upload release bundle
         if: steps.ver.outputs.release == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-bundle
+          path: dist/
+          retention-days: 5
+          if-no-files-found: error
+
+  # Publishing is a separate job so that the only job allowed to write to the repository never
+  # runs Gradle, tests or anything else from the source tree.
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: needs.build.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write      # create the release and upload its files
+      id-token: write      # sign the build provenance attestation
+      attestations: write  # store the attestation
+
+    steps:
+      - name: Download build outputs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-bundle
+          path: dist
+
+      - name: Verify checksums
+        run: cd dist && sha256sum --check --strict SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.apk
+            dist/*.aab
+
+      - name: Write release notes
         shell: bash
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+          CERT_SHA256: ${{ needs.build.outputs.cert_sha256 }}
+          REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
           {
-            echo "## Nothing VPN ${{ steps.ver.outputs.tag }}"
+            echo "## Nothing VPN $TAG"
             echo ""
             echo "### Which file should I download?"
             echo ""
@@ -302,31 +421,28 @@ jobs:
             echo "| \`...-universal.apk\` | Works on both, but the file is bigger. |"
             echo "| \`....aab\` | For uploading to Google Play. Can't be installed directly. |"
             echo "| \`SHA256SUMS.txt\` | To verify your download. |"
-            if [ "${{ steps.signing.outputs.mode }}" != "release" ]; then
-              echo ""
-              echo "> ⚠️ This build was signed with a **debug key** because no release keystore was configured."
-              echo "> Updating over a build signed with a different key will require uninstalling first."
-            fi
+            echo ""
+            echo "### Verify your download"
+            echo ""
+            echo "- File integrity: \`sha256sum --check SHA256SUMS.txt\`"
+            echo "- Signing certificate (SHA-256): \`$CERT_SHA256\`"
+            echo "  Compare with \`apksigner verify --print-certs <file>.apk\`. It must be the same for every release."
+            echo "- Built by this repository's workflow: \`gh attestation verify <file> --repo $REPO\`"
             echo ""
             echo "---"
           } > "$RUNNER_TEMP/release-notes.md"
 
       - name: Publish GitHub Release
-        if: steps.ver.outputs.release == 'true'
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
-          tag_name: ${{ steps.ver.outputs.tag }}
+          tag_name: ${{ needs.build.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: Nothing VPN ${{ steps.ver.outputs.tag }}
+          name: Nothing VPN ${{ needs.build.outputs.tag }}
           body_path: ${{ runner.temp }}/release-notes.md
           generate_release_notes: true
-          prerelease: ${{ steps.ver.outputs.prerelease == 'true' }}
+          prerelease: ${{ needs.build.outputs.prerelease == 'true' }}
           fail_on_unmatched_files: true
           files: |
             dist/*.apk
             dist/*.aab
             dist/SHA256SUMS.txt
-
-      - name: Remove signing files
-        if: always()
-        run: rm -f debug.keystore "$RUNNER_TEMP/release.keystore"
