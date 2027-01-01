@@ -2,19 +2,27 @@ package com.nothing.vpn
 
 import com.nothing.vpn.data.AppSettingsState
 import com.nothing.vpn.data.PrivacySwitches
+import com.nothing.vpn.vpn.HttpsDowngradeException
 import com.nothing.vpn.vpn.LookupsDisabledException
 import com.nothing.vpn.vpn.NetworkPolicy
 import com.nothing.vpn.vpn.NetworkPolicy.withPrivacyPolicy
 import com.nothing.vpn.vpn.PlainHttpBlockedException
 import com.nothing.vpn.vpn.SubscriptionRequest
+import com.nothing.vpn.vpn.ThroughputProbe
 import com.nothing.vpn.vpn.UserInitiatedLookup
 import com.nothing.vpn.vpn.V2RayParserAndFetcher
 import com.sun.net.httpserver.HttpServer
+import com.sun.net.httpserver.HttpsConfigurator
+import com.sun.net.httpserver.HttpsServer
 import java.io.IOException
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicInteger
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.tls.HandshakeCertificates
+import okhttp3.tls.HeldCertificate
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -78,7 +86,10 @@ class NetworkPolicyTest {
 
     @Test
     fun `lookup services are refused while lookups are off, except a check the user started`() {
-        val lookupUrls = listOf("https://ipwho.is/", "https://ipwho.is/1.2.3.4", "https://ipapi.co/json/", "https://api.ip.sb/geoip", "https://www.ipwho.is/")
+        val lookupUrls = listOf(
+            "https://ipwho.is/", "https://ipwho.is/1.2.3.4", "https://ipapi.co/json/", "https://api.ip.sb/geoip",
+            "https://www.ipwho.is/", ThroughputProbe.PROBE_URL
+        )
         lookupUrls.forEach { NetworkPolicy.check(request(it)) }
 
         apply(lookups = false)
@@ -89,6 +100,37 @@ class NetworkPolicyTest {
         // Only the listed services are affected.
         NetworkPolicy.check(request("https://example.org/"))
         NetworkPolicy.check(request("https://notipwho.is/"))
+    }
+
+    @Test
+    fun `the speed test is behind the lookups switch too`() {
+        // One list decides what the switch covers, and the speed test's own address is on it.
+        assertTrue(ThroughputProbe.PROBE_URL.toHttpUrl().host in PrivacySwitches.SPEED_TEST_HOSTS)
+        assertEquals(
+            PrivacySwitches.ADDRESS_LOOKUP_HOSTS + PrivacySwitches.SPEED_TEST_HOSTS,
+            PrivacySwitches.LOOKUP_HOSTS
+        )
+
+        apply(lookups = false)
+        assertThrows(LookupsDisabledException::class.java) { NetworkPolicy.check(request(ThroughputProbe.PROBE_URL)) }
+        // The rule looks at the address, not the route, so a download through a server is refused as well.
+        assertEquals(0.0, ThroughputProbe.measureSingleStreamMbps(socksPort = null), 0.0)
+    }
+
+    @Test
+    fun `an https link is never followed down to plain http`() {
+        val original = request("https://example.org/sub", subscription = true)
+        val downgraded = request("http://example.org/sub", subscription = true)
+
+        assertThrows(HttpsDowngradeException::class.java) { NetworkPolicy.check(downgraded, original) }
+
+        // Allowing plain HTTP subscriptions is about links typed as http://, not about this.
+        apply(plainHttp = true)
+        NetworkPolicy.check(downgraded)
+        assertThrows(HttpsDowngradeException::class.java) { NetworkPolicy.check(downgraded, original) }
+        // A redirect that stays on HTTPS, or one between two plain HTTP addresses, is not a downgrade.
+        NetworkPolicy.check(request("https://other.example.org/sub", subscription = true), original)
+        NetworkPolicy.check(request("http://other.example.org/sub", subscription = true), downgraded)
     }
 
     @Test
@@ -162,6 +204,55 @@ class NetworkPolicyTest {
             assertEquals("$target/final", response.request.url.toString())
         }
         assertEquals(2, hits.get())
+    }
+
+    /** A local HTTPS server with a throw-away certificate, and a client that trusts only that certificate. */
+    private fun httpsServer(hits: AtomicInteger, location: String): Pair<String, OkHttpClient> {
+        val localhost = InetAddress.getByName("localhost").canonicalHostName
+        val certificate = HeldCertificate.Builder().addSubjectAlternativeName(localhost).build()
+        val serverCertificates = HandshakeCertificates.Builder().heldCertificate(certificate).build()
+        val clientCertificates = HandshakeCertificates.Builder().addTrustedCertificate(certificate.certificate).build()
+
+        val server = HttpsServer.create(InetSocketAddress(localhost, 0), 0)
+        server.httpsConfigurator = HttpsConfigurator(serverCertificates.sslContext())
+        server.createContext("/") { exchange ->
+            hits.incrementAndGet()
+            exchange.responseHeaders.add("Location", location)
+            exchange.sendResponseHeaders(302, -1)
+            exchange.close()
+        }
+        server.start()
+        servers += server
+
+        val client = OkHttpClient.Builder()
+            .withPrivacyPolicy()
+            .sslSocketFactory(clientCertificates.sslSocketFactory(), clientCertificates.trustManager)
+            .build()
+        return "https://$localhost:${server.address.port}" to client
+    }
+
+    @Test
+    fun `a redirect from https to plain http is refused even when plain http subscriptions are allowed`() {
+        val targetHits = AtomicInteger()
+        val target = server(targetHits)
+        val firstHits = AtomicInteger()
+        val (first, tlsClient) = httpsServer(firstHits, location = "$target/final")
+
+        // Allowed first: that is the case a missing rule would let through.
+        for (plainHttpAllowed in listOf(true, false)) {
+            apply(plainHttp = plainHttpAllowed)
+            firstHits.set(0)
+            assertThrows("plain HTTP allowed: $plainHttpAllowed", HttpsDowngradeException::class.java) {
+                tlsClient.newCall(request("$first/start", subscription = true)).execute()
+            }
+            assertEquals("the HTTPS server must have been reached", 1, firstHits.get())
+            assertEquals("the plain HTTP address must not be requested", 0, targetHits.get())
+        }
+
+        // The same plain HTTP address is fine when the user's own link pointed at it.
+        apply(plainHttp = true)
+        client.newCall(request("$target/final", subscription = true)).execute().use { assertEquals(200, it.code) }
+        assertEquals(1, targetHits.get())
     }
 
     @Test

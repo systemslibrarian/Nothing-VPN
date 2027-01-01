@@ -1,6 +1,7 @@
 package com.nothing.vpn
 
 import com.nothing.vpn.data.AppSettingsState
+import com.nothing.vpn.data.PrivacySwitches
 import com.nothing.vpn.data.ServerEntity
 import com.nothing.vpn.vpn.AndroidVpnReport
 import com.nothing.vpn.vpn.CheckState
@@ -454,6 +455,31 @@ class PrivacyReportTest {
         assertFalse(max.rootMode)
         assertFalse(max.perAppProxyEnabled)
         assertEquals("the user's app list is kept for later", setOf("a"), max.splitExcludeApps)
+    }
+
+    @Test
+    fun `maximum privacy claims only what the settings establish`() {
+        val summary = SecurityMode.MAXIMUM_PRIVACY.summary
+        // The app keeps itself out of the tunnel, so "everything" would be untrue.
+        assertFalse(summary.contains("Everything", ignoreCase = true))
+        assertTrue(summary.contains("every other app"))
+        assertTrue(summary.contains("The app's own requests, such as subscription updates, go outside the tunnel."))
+        // The kill switch belongs to Android and is reported in its own row, never implied by the mode.
+        assertFalse(summary.contains("kill switch", ignoreCase = true))
+        assertFalse(summary.contains("block", ignoreCase = true))
+    }
+
+    @Test
+    fun `the lookups row names every service behind the switch`() {
+        val on = rows(inputs(settings = AppSettingsState(onlineLookups = true))).getValue("lookups")
+        (PrivacySwitches.ADDRESS_LOOKUP_HOSTS + PrivacySwitches.SPEED_TEST_HOSTS).forEach { host ->
+            assertTrue("$host should be named", on.detail.contains(host))
+        }
+        assertTrue(on.detail.contains("through servers being ranked"))
+
+        val off = rows(inputs(settings = AppSettingsState(onlineLookups = false))).getValue("lookups")
+        assertEquals(CheckState.OFF, off.state)
+        assertTrue(off.detail.contains("runs no speed tests"))
     }
 
     @Test

@@ -328,6 +328,8 @@ dependencies {
   implementation(libs.okhttp)
   testImplementation(libs.androidx.core)
   testImplementation(libs.junit)
+  // Test only: makes a throw-away certificate so a test can run a local HTTPS server.
+  testImplementation(libs.okhttp.tls)
   testImplementation(libs.robolectric)
   "ksp"(libs.androidx.room.compiler)
 }

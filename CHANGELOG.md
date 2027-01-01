@@ -15,7 +15,8 @@ Notable changes, newest first. Versions follow the release tags.
 - **Security modes**, worked out from your settings: Maximum privacy, Everyday protection and
   Advanced. *Switch to maximum privacy* lists what it will change before changing it. A mode
   describes your settings only: when the selected server does not encrypt the tunnel, the mode says
-  so next to its name, in Privacy Center and in Settings.
+  so next to its name, in Privacy Center and in Settings. Maximum privacy also says that the app's
+  own requests, such as subscription updates, go outside the tunnel.
 - **Server protection** page: how the selected server's link is encrypted, from its actual
   configuration. Checked against the source of the bundled Xray core. Post-quantum protection is
   never claimed.
@@ -25,8 +26,9 @@ Notable changes, newest first. Versions follow the release tags.
 - A **NOT ENCRYPTED** label in the server list and a warning when connecting, for servers whose
   link does not encrypt the tunnel. Servers the bundled core cannot run are labelled
   **WILL NOT CONNECT**.
-- **Online lookups** switch: turns off every request to the address and location services and the
-  speed baseline.
+- **Online lookups** switch: turns off every request to the address and location services and every
+  speed test, whether it would go out directly or through a server. One list of hosts decides what
+  the switch covers, and it is enforced for every request the app makes.
 - **Third-party notices** page in the app, available offline.
 - Certificate pinning from share links (`pcs`, `vcn`), and `wg://` and `socks5h://` links.
 - `PRIVACY.md`, `SECURITY.md`, `CONTRIBUTING.md`, `THIRD_PARTY_NOTICES.md` and a per-release
@@ -37,7 +39,7 @@ Notable changes, newest first. Versions follow the release tags.
 - **Connection history is off unless you turn it on.** If you already have history from an earlier
   version it stays on until you switch it off. Switching it off erases it.
 - **Subscription links must use HTTPS** unless you allow plain HTTP in Privacy Center. A redirect
-  from HTTPS to HTTP is refused.
+  from HTTPS to HTTP is refused in every case, including when plain HTTP is allowed.
 - **Automatic choices never trade away encryption.** Failover and *Fastest server* do not pick an
   unencrypted server while you have an encrypted one.
 - **The home screen no longer says "You are protected" for an unencrypted server.** It says

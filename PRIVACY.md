@@ -88,8 +88,8 @@ tap **Switch to maximum privacy**.
 | The same services, **through the server** | After connecting | A request to show where the server exits. They see the server's address. |
 | `speed.cloudflare.com` | When ranking servers by speed | A 1.5 MB download from your own connection as a baseline, and through each server being ranked. Says it comes from `NothingVPN/1.0`. |
 
-With lookups off, none of these requests are made, and the app shows a location only when a
-subscription names it. One exception is deliberate: **Check exit address** in Privacy Center is a
+With lookups off, none of these requests are made, directly or through a server, and the app shows
+a location only when a subscription names it. One exception is deliberate: **Check exit address** in Privacy Center is a
 test you start by hand, so it runs even with lookups off. It asks `ipwho.is` (or `api.ip.sb` if
 that fails) for your phone's address directly, and again through the server, and compares them.
 

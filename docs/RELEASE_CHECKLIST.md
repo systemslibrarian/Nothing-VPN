@@ -70,6 +70,9 @@ packet capture (or the router's own) is needed for the lines marked **capture**.
 - [ ] History on, then off: earlier sessions are gone.
 - [ ] Online lookups off: **capture** shows no connection to ipwho.is, ipapi.co, api.ip.sb or
       speed.cloudflare.com while opening the app, adding servers and testing them.
+- [ ] Online lookups off, with a server whose traffic you can watch: adding it and testing it
+      produces only the connectivity check (for example `www.gstatic.com`), and no request for
+      the address services or speed.cloudflare.com.
 - [ ] Connected in VPN mode: `adb shell ss -ltn` (or `netstat`) shows no listener on 10808 or 10809.
 
 ## Split tunneling

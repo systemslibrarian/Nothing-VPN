@@ -247,6 +247,23 @@ jobs:
         if: always()
         run: rm -f debug.keystore "$RUNNER_TEMP/release.keystore"
 
+      # The same build has taken 4 minutes on one GitHub machine and 21 on another, all of the
+      # difference in the code-shrinking task. This prints what the machine had to work with, so a
+      # slow run can be explained. It sees no secrets and can never fail the job.
+      - name: Report build machine load
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          echo "Processors: $(nproc 2>/dev/null || echo unknown)"
+          free -m 2>/dev/null || true
+          # Time the machine has spent stalled since it started, waiting for each resource.
+          for resource in cpu memory io; do
+            echo "pressure/$resource: $( { cat "/proc/pressure/$resource" 2>/dev/null || echo unavailable; } | tr '\n' ' ')"
+          done
+          echo "Largest processes by memory (MB, name):"
+          ps -eo rss=,comm= --sort=-rss 2>/dev/null | head -5 | awk '{ printf "  %6d  %s\n", $1 / 1024, $2 }' || true
+
       - name: Collect and rename outputs
         id: files
         shell: bash

@@ -96,6 +96,40 @@ class BuildCommitmentsTest {
     }
 
     @Test
+    fun `every request the app can make goes through the privacy policy`() {
+        val files = sources()
+        // Each HTTP client must be built with the policy, so no request can skip the user's switches.
+        val builder = Regex("""OkHttpClient\s*\.\s*Builder\s*\(\s*\)""")
+        val sites = files.flatMap { file ->
+            val text = file.readText()
+            builder.findAll(text).map { match ->
+                val statement = text.substring(match.range.first).substringBefore(".build()")
+                "${file.name}:${text.substring(0, match.range.first).count { it == '\n' } + 1}" to
+                    statement.contains(".withPrivacyPolicy()")
+            }
+        }
+        assertTrue("the scan should find the app's HTTP clients", sites.size >= 3)
+        assertEquals("HTTP clients built without the privacy policy", emptyList<String>(), sites.filterNot { it.second }.map { it.first })
+
+        // No other way of fetching something from the network is used: each would bypass the policy.
+        val bypasses = listOf(
+            "OkHttpClient()", "HttpURLConnection", "HttpsURLConnection", ".openConnection(", ".openStream(",
+            "WebView", "DownloadManager", "android.webkit"
+        )
+        val hits = files.flatMap { file ->
+            val text = file.readText()
+            bypasses.filter { text.contains(it) }.map { "${file.name}: $it" }
+        }
+        assertEquals(emptyList<String>(), hits)
+
+        // The speed test and the address services are all behind the one Online lookups switch,
+        // and the privacy notice names each of them.
+        PrivacySwitches.LOOKUP_HOSTS.forEach { host ->
+            assertTrue("PRIVACY.md must name $host", privacyNotice.contains(host))
+        }
+    }
+
+    @Test
     fun `the notices shown in the app match the notices file`() {
         val file = File(root, "THIRD_PARTY_NOTICES.md").readText()
         assertTrue(ThirdPartyNotices.ALL.size >= 10)
