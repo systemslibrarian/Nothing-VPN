@@ -29,7 +29,7 @@ Run all three commands before you send a pull request. CI runs the same ones.
 | --- | --- |
 | `app/src/main/java/com/nothing/vpn/vpn/` | The VPN service, configuration parsing and hardening, network policy, Privacy Center model |
 | `app/src/main/java/com/nothing/vpn/ui/` | Compose screens and the view model |
-| `app/src/main/java/com/nothing/vpn/data/` | Settings, database, usage history |
+| `app/src/main/java/com/nothing/vpn/data/` | Settings, database, encryption of saved secrets, usage history |
 | `app/src/test/` | Unit tests |
 | `app/schemas/` | Exported database schemas, one file per version |
 
@@ -45,6 +45,10 @@ These keep the app's promises true. A failing test tells you what to update.
   the lookup switch are enforced in one place.
 - **A database change** needs a migration and a new schema file. Saved servers must survive an
   update: see `DatabaseMigrationTest.kt`.
+- **Anything secret that is written to storage** (a password, a key, a link that carries a token)
+  goes through `StorageCipher`. `SealedStorageTest.kt` uses the app the way a person would and then
+  searches every file it wrote for the test passwords. The tables as stored are reachable only from
+  the data layer: the rest of the app uses `VpnDao`, which encrypts on the way in.
 - **Privacy Center never says more than the app knows.** A row may say "Passed" or "Failed" only
   when a test produced that result. Everything else is labelled with where the answer came from.
 

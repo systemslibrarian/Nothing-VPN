@@ -15,6 +15,9 @@ the app is built, or from a test it ran.
 - There is no analytics, advertising, tracking or crash-reporting code in the app.
 - Your servers, settings and (if you turn it on) history stay on your phone. They are not backed
   up to the cloud by Android.
+- Server passwords, keys and links are encrypted on the phone, with a key that Android's keystore
+  holds and the app cannot export.
+- Nothing is looked up about you or your servers until you turn lookups on.
 - Your VPN traffic goes to the server you chose. **Whoever runs that server can see where your
   traffic goes**, exactly as your internet provider could without a VPN. The app cannot change that.
   Use a server you trust.
@@ -34,19 +37,46 @@ the app is built, or from a test it ran.
 
 ## What is kept on your phone
 
-Everything is in the app's private storage, which other apps cannot read. It is not encrypted
-beyond what Android does for the whole phone, and it is excluded from Android backup and
-device-to-device transfer.
+Everything is in the app's private storage, which other apps cannot read, and it is excluded from
+Android backup and device-to-device transfer. The parts that would let someone use your servers are
+also encrypted by the app. The rest has the encryption Android gives the whole phone and no more.
 
-| What | Where | Notes |
-| --- | --- | --- |
-| Servers and subscriptions | Database | Includes server addresses and their passwords or IDs. |
-| Settings | Preferences | Includes your split-tunneling app list and custom DNS servers. |
-| The last server you connected to | Preferences | Kept so Always-on VPN can reconnect after a restart. Cleared when you clear servers. |
-| Last downloaded subscription | File cache | Used when a subscription cannot be reached. |
-| A speed figure for your connection | Preferences | One number, stored with the connection type (Wi-Fi, mobile, ethernet), not a network name. |
-| Connection history | Preferences | **Off unless you turn it on.** Session times, server names and data totals, for up to 100 sessions and 90 days. Turning it off erases it. |
-| Diagnostic log | Memory only | Up to 250 lines, gone when the app closes. Shared only if you tap Share. |
+| What | Where | Encrypted by the app | Notes |
+| --- | --- | --- | --- |
+| Servers and subscriptions | Database | **Yes:** passwords, IDs and keys, full configurations, share links, subscription links. **No:** addresses, ports, names, locations, test results. | The lists are sorted and searched by the parts that are not encrypted. |
+| Settings | Preferences | Only the subscription link kept there. | Includes your split-tunneling app list, custom DNS servers and favourites (server address and port). |
+| The last server you connected to | Preferences | **Yes:** its configuration, which holds the password or key. **No:** its name, address and port. | Kept so Always-on VPN can reconnect after a restart. Cleared when you clear servers. |
+| Last downloaded subscription | File cache | **Yes** | Used when a subscription cannot be reached. Removed with its subscription. The file's name is a hash, not the link. |
+| A speed figure for your connection | Preferences | No | One number, stored with the connection type (Wi-Fi, mobile, ethernet), not a network name. |
+| Connection history | Preferences | No | **Off unless you turn it on.** Session times, server names and data totals, for up to 100 sessions and 90 days. Turning it off erases it. |
+| Diagnostic log | Memory only | Not stored | Up to 250 lines, gone when the app closes. Shared only if you tap Share. |
+
+### How the encryption works, and what it is worth
+
+- **How.** Each value is encrypted with AES-256-GCM under one storage key made on your phone. The
+  storage key is itself encrypted by a second key that is generated inside the Android Keystore.
+  The app can use that key but cannot read or export it. On most phones the keystore keeps it in
+  hardware that is separate from Android's own storage; **Privacy Center › Saved servers** shows
+  what Android reports for yours.
+- **What it is for.** A copy of the app's files is not enough to read a password, a key or a link:
+  the keystore of the same phone is needed as well.
+- **What it does not do.** It does not stop someone who can use your phone while it is unlocked, or
+  software with root access: they can ask the keystore, as the app does. The key is not tied to
+  your fingerprint or PIN, because the VPN has to reconnect by itself after a restart. Server
+  addresses and names are not encrypted, so a copy of the files still shows which servers you
+  saved. It keeps values secret; it is not a guard against someone who can already change the app's
+  files.
+- **Updating.** What an earlier version stored unencrypted is encrypted the first time this
+  version starts, and the database is compacted so the old text is not left inside it. As with any
+  file, the phone's storage may keep old blocks until it reuses them.
+- **If the key cannot be used.** The app never deletes what it cannot open. If the keystore fails
+  for a while, those servers are hidden and come back when it works again. If the key is gone for
+  good, Privacy Center says how many items cannot be opened and offers to remove them; you then add
+  those servers again. Until then, anything new you add is stored unencrypted, and is encrypted as
+  soon as a key is available. On a phone whose keystore cannot make a key at all, everything is
+  stored as earlier versions stored it, and Privacy Center says **Not encrypted**.
+- **Root mode** (only in builds made with `-ProotMode=true`). Xray runs as a separate program and
+  reads its configuration from a file. The app deletes the file once Xray has started.
 
 If you used a version before history became opt-in and already have history, it stays on until you
 switch it off.
@@ -76,11 +106,13 @@ unless you allowed it for subscriptions, and the lookup services are refused whi
 | DNS, **through the tunnel** | While connected | Apps' name lookups go to the resolver you chose: Cloudflare `1.1.1.1` by default, AdGuard when NetShield is on, or your own. |
 | Your network's DNS | When connecting | The name of your VPN server has to be looked up before the tunnel exists. |
 
-### Online lookups (on by default, one switch turns them all off)
+### Online lookups (off unless you turn them on)
 
-These exist to show your address, place servers on the map and rank servers by speed. They are the
-one convenience that is on out of the box. Turn them off in **Privacy Center › Online lookups**, or
-tap **Switch to maximum privacy**.
+These exist to show your address, place servers on the map and rank servers by speed. They are off
+on a new install, and one switch controls all of them: **Privacy Center › Online lookups**.
+
+If you updated from a version in which these lookups always ran, they stay on until you turn them
+off there, or tap **Switch to maximum privacy**.
 
 | Contact | When | What is sent |
 | --- | --- | --- |

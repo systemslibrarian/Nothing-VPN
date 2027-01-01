@@ -1,0 +1,574 @@
+package com.nothing.vpn
+
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
+import com.nothing.vpn.data.ActiveTunnelSnapshot
+import com.nothing.vpn.data.AppSettingsState
+import com.nothing.vpn.data.KeyProtection
+import com.nothing.vpn.data.ServerEntity
+import com.nothing.vpn.data.StorageCipher
+import com.nothing.vpn.data.StorageState
+import com.nothing.vpn.data.SubscriptionCache
+import com.nothing.vpn.data.SubscriptionEntity
+import com.nothing.vpn.data.VpnDatabase
+import com.nothing.vpn.data.VpnPreferencesStore
+import com.nothing.vpn.vpn.V2RayParserAndFetcher
+import java.io.File
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+/**
+ * Saved servers, subscriptions, the running tunnel's configuration and downloaded server lists:
+ * the app sees them in the clear, and what reaches storage is encrypted. The tests look at the
+ * files themselves, because that is what someone with a copy of them would have.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class SealedStorageTest {
+
+    private val context: Context = ApplicationProvider.getApplicationContext()
+    private val keyFile = File(context.noBackupFilesDir, "sealed-storage-test.key")
+    private val databaseName = "sealed-storage-test.db"
+    private val keystore = FakeKeystore()
+    private var now = 0L
+    private val opened = mutableListOf<VpnDatabase>()
+
+    /** A start of the app: a new cipher over the same key file, used by every store. */
+    private fun start(keystore: FakeKeystore = this.keystore): StorageCipher =
+        StorageCipher(keyFile, keystore, clock = { now }, pause = { }).also { StorageCipher.replaceForTest(it) }
+
+    private fun open(cipher: StorageCipher): VpnDatabase = VpnDatabase.build(context, databaseName, cipher).also { opened += it }
+
+    private fun closeAll() {
+        opened.forEach { runCatching { it.close() } }
+        opened.clear()
+    }
+
+    private fun settingsFile() = context.getSharedPreferences("v2ray_vpn_prefs", Context.MODE_PRIVATE)
+
+    /** Waits until everything the settings store wrote is in its file. */
+    private fun flushSettings() {
+        settingsFile().edit().putBoolean("test_flush", true).commit()
+    }
+
+    private fun cacheFiles(): List<File> = File(context.filesDir, "nothing_cache").listFiles()?.toList().orEmpty()
+
+    @Before
+    fun setUp() {
+        closeAll()
+        context.deleteDatabase(databaseName)
+        keyFile.delete()
+        settingsFile().edit().clear().commit()
+        cacheFiles().forEach { it.delete() }
+    }
+
+    @After
+    fun tearDown() {
+        closeAll()
+        context.deleteDatabase(databaseName)
+        keyFile.delete()
+        settingsFile().edit().clear().commit()
+        cacheFiles().forEach { it.delete() }
+        StorageCipher.replaceForTest(null)
+    }
+
+    // ------------------------------------------------------------ what is stored
+
+    private val parser = V2RayParserAndFetcher()
+    private val trojan: ServerEntity =
+        parser.parseImportPayload("trojan://$TROJAN_PASSWORD@nl.example.org:8443?security=tls&sni=nl.example.org#NL").single()
+    private val vless: ServerEntity =
+        parser.parseImportPayload("vless://$VLESS_ID@de.example.org:443?security=tls&sni=de.example.org&type=ws#DE").single()
+    private val socks: ServerEntity =
+        parser.parseImportPayload("socks5://someone:$SOCKS_PASSWORD@203.0.113.13:1080#Socks").single()
+
+    private val snapshot = ActiveTunnelSnapshot(
+        country = "Netherlands",
+        host = "nl.example.org",
+        port = 8443,
+        protocol = "Trojan",
+        xrayJson = """{"outbounds":[{"protocol":"trojan","settings":{"servers":[{"address":"nl.example.org","password":"$TROJAN_PASSWORD"}]}}]}""",
+        tunMode = true,
+        enableIpv6 = false,
+        dnsMode = "Auto (DoH)",
+        routingMode = "Global",
+        perAppProxyEnabled = false,
+        bypassSelectedApps = false,
+        selectedAppPackages = emptySet()
+    )
+
+    private val downloadedList = "trojan://$TROJAN_PASSWORD@nl.example.org:8443#NL\nvless://$VLESS_ID@de.example.org:443#DE\n"
+
+    private val secrets = listOf(TROJAN_PASSWORD, VLESS_ID, SOCKS_PASSWORD, SUBSCRIPTION_TOKEN)
+
+    /** Everything the app's stores do with a secret, as it happens when servers are added and used. */
+    private suspend fun useTheApp(db: VpnDatabase) {
+        val dao = db.vpnDao()
+        dao.insertServers(listOf(trojan.copy(subscriptionUrl = SUB_URL), vless.copy(subscriptionUrl = SUB_URL), socks))
+        dao.insertSubscription(SubscriptionEntity(url = SUB_URL, name = "Mine"))
+        val settings = VpnPreferencesStore(context)
+        settings.saveSettings(AppSettingsState(activeSubscriptionUrl = SUB_URL))
+        settings.saveActiveTunnelSnapshot(snapshot)
+        SubscriptionCache.save(context, SUB_URL, downloadedList)
+        flushSettings()
+    }
+
+    /** The names of the app's files that contain [text], wherever it keeps them. */
+    private fun filesContaining(text: String): List<String> {
+        val needle = text.toByteArray()
+        val roots = listOfNotNull(
+            context.dataDir, context.filesDir, context.noBackupFilesDir, context.cacheDir,
+            context.getDatabasePath(databaseName).parentFile, File(context.dataDir, "shared_prefs")
+        )
+        return roots.flatMap { root -> root.walkTopDown().filter { it.isFile }.toList() }
+            .distinctBy { it.canonicalPath }
+            .filter { file -> contains(file.readBytes(), needle) }
+            .map { it.name }
+    }
+
+    private fun contains(haystack: ByteArray, needle: ByteArray): Boolean {
+        if (needle.isEmpty() || haystack.size < needle.size) return false
+        outer@ for (i in 0..haystack.size - needle.size) {
+            for (j in needle.indices) if (haystack[i + j] != needle[j]) continue@outer
+            return true
+        }
+        return false
+    }
+
+    @Test
+    fun `the test servers carry the secrets the tests look for`() {
+        assertTrue(trojan.toString().contains(TROJAN_PASSWORD))
+        assertTrue(vless.toString().contains(VLESS_ID))
+        assertTrue(socks.toString().contains(SOCKS_PASSWORD))
+    }
+
+    // ------------------------------------------------------------ nothing secret on disk
+
+    @Test
+    fun `no password, key or link is in any file the app writes`() = runBlocking {
+        // First without encryption, to show that this test can see a secret when one is there.
+        keystore.broken = true
+        useTheApp(open(start()))
+        closeAll()
+        for (secret in secrets) assertTrue("$secret should be visible without encryption", filesContaining(secret).isNotEmpty())
+        setUp()
+
+        keystore.broken = false
+        val db = open(start())
+        useTheApp(db)
+        closeAll()
+        for (secret in secrets) assertEquals("$secret on disk", emptyList<String>(), filesContaining(secret))
+    }
+
+    // ------------------------------------------------------------ servers
+
+    @Test
+    fun `a saved server comes back unchanged and its secrets are encrypted in the table`() = runBlocking {
+        val db = open(start())
+        val dao = db.vpnDao()
+        val id = dao.insertServer(trojan.copy(subscriptionUrl = SUB_URL))
+        assertEquals(trojan.copy(id = id, subscriptionUrl = SUB_URL), dao.getAllServersOnce().single())
+        assertEquals(trojan.copy(id = id, subscriptionUrl = SUB_URL), dao.observeAllServers().first().single())
+
+        val row = db.storedDao().getAllServersOnce().single()
+        assertTrue(row.uuidOrPassword.startsWith("nvpn:sealed:v1:"))
+        assertTrue(row.shareUri.startsWith("nvpn:sealed:v1:"))
+        assertTrue(row.subscriptionUrl.startsWith("nvpn:sealed:v1:"))
+        assertTrue(row.rawConfigJson.isEmpty() || row.rawConfigJson.startsWith("nvpn:sealed:v1:"))
+        assertFalse(row.toString().contains(TROJAN_PASSWORD))
+        assertFalse(row.toString().contains(SUBSCRIPTION_TOKEN))
+
+        // What the lists are sorted and searched by stays as it is.
+        assertEquals(trojan.host, row.host)
+        assertEquals(trojan.port, row.port)
+        assertEquals(trojan.countryName, row.countryName)
+        assertEquals(trojan.protocolDisplay, row.protocolDisplay)
+    }
+
+    @Test
+    fun `changing a server keeps its secrets encrypted and everything else works on the row`() = runBlocking {
+        val db = open(start())
+        val dao = db.vpnDao()
+        val id = dao.insertServer(trojan)
+        val saved = dao.getAllServersOnce().single()
+
+        dao.updateServer(saved.copy(pingMs = 42, uuidOrPassword = "a-new-password"))
+        dao.updateServerPing(id, 43, 1_000L)
+        dao.updateServerGeo(id, "Netherlands", "NL", "198.51.100.7", "Trojan")
+        dao.updateServerRank(id, true, 1)
+        dao.clearSelection()
+        dao.markSelected(id)
+
+        val after = dao.getAllServersOnce().single()
+        assertEquals("a-new-password", after.uuidOrPassword)
+        assertEquals(43, after.pingMs)
+        assertEquals("198.51.100.7", after.resolvedIp)
+        assertTrue(after.isSelected)
+        assertEquals(saved.shareUri, after.shareUri)
+        assertFalse(db.storedDao().getAllServersOnce().single().toString().contains("a-new-password"))
+
+        dao.deleteServerById(id)
+        assertTrue(dao.getAllServersOnce().isEmpty())
+    }
+
+    @Test
+    fun `servers are found by their subscription's link although the link is encrypted`() = runBlocking {
+        val dao = open(start()).vpnDao()
+        dao.insertServers(
+            listOf(
+                trojan.copy(subscriptionUrl = SUB_URL, isCustom = false),
+                vless.copy(subscriptionUrl = SUB_URL, isCustom = true),
+                socks.copy(subscriptionUrl = OTHER_URL, isCustom = false),
+                trojan.copy(host = "manual.example.org", subscriptionUrl = "", isCustom = true)
+            )
+        )
+        fun hosts() = runBlocking { dao.getAllServersOnce().map { it.host }.toSet() }
+
+        dao.deleteFetchedServersForSubscription(SUB_URL)
+        assertEquals(setOf(vless.host, socks.host, "manual.example.org"), hosts())
+
+        dao.deleteServersBySubscription("https://sub.example.net/somebody-else")
+        assertEquals(3, hosts().size)
+
+        dao.deleteServersBySubscription(SUB_URL)
+        assertEquals(setOf(socks.host, "manual.example.org"), hosts())
+
+        dao.deleteFetchedServers()
+        assertEquals(setOf("manual.example.org"), hosts())
+    }
+
+    @Test
+    fun `a long server list is stored, read and removed in one go`() = runBlocking {
+        val dao = open(start()).vpnDao()
+        val many = (1..1_300).map { trojan.copy(host = "s$it.example.org", subscriptionUrl = SUB_URL, isCustom = false) }
+        dao.insertServers(many)
+        val read = dao.getAllServersOnce()
+        assertEquals(1_300, read.size)
+        assertTrue(read.all { it.uuidOrPassword == TROJAN_PASSWORD && it.subscriptionUrl == SUB_URL })
+
+        dao.deleteServersBySubscription(SUB_URL)
+        assertTrue(dao.getAllServersOnce().isEmpty())
+    }
+
+    // ------------------------------------------------------------ subscriptions
+
+    @Test
+    fun `a subscription is found, changed and removed by its link`() = runBlocking {
+        val db = open(start())
+        val dao = db.vpnDao()
+        dao.insertSubscription(SubscriptionEntity(url = SUB_URL, name = "Mine"))
+        dao.insertSubscription(SubscriptionEntity(url = OTHER_URL, name = "Other"))
+
+        val rows = db.storedDao().getSubscriptionsOnce()
+        assertTrue(rows.all { it.url.startsWith("nvpn:sealed:v1:") })
+        assertEquals(setOf("Mine", "Other"), rows.map { it.name }.toSet())
+
+        val mine = dao.getSubscriptionByUrl(SUB_URL)!!
+        assertEquals("Mine", mine.name)
+        assertEquals(SUB_URL, mine.url)
+        assertNull(dao.getSubscriptionByUrl("https://nobody.example.org/sub"))
+
+        dao.updateSubscription(mine.copy(serverCount = 12))
+        assertEquals(12, dao.getSubscriptionByUrl(SUB_URL)!!.serverCount)
+        assertEquals(setOf(SUB_URL, OTHER_URL), dao.getSubscriptionsOnce().map { it.url }.toSet())
+        assertEquals(setOf(SUB_URL, OTHER_URL), dao.observeSubscriptions().first().map { it.url }.toSet())
+
+        dao.deleteSubscriptionByUrl(SUB_URL)
+        assertEquals(listOf(OTHER_URL), dao.getSubscriptionsOnce().map { it.url })
+    }
+
+    // ------------------------------------------------------------ updating from an earlier version
+
+    @Test
+    fun `what an earlier version stored in the clear is encrypted at the first start and nothing is lost`() = runBlocking {
+        // An earlier version: the same tables and files, everything in the clear.
+        keystore.broken = true
+        useTheApp(open(start()))
+        closeAll()
+        assertTrue(filesContaining(TROJAN_PASSWORD).isNotEmpty())
+
+        // The update, on a phone whose keystore works.
+        keystore.broken = false
+        val cipher = start()
+        val db = open(cipher)
+        val dao = db.vpnDao()
+
+        val servers = dao.getAllServersOnce()
+        assertEquals(setOf(trojan.host, vless.host, socks.host), servers.map { it.host }.toSet())
+        assertEquals(TROJAN_PASSWORD, servers.first { it.host == trojan.host }.uuidOrPassword)
+        assertEquals(trojan.shareUri, servers.first { it.host == trojan.host }.shareUri)
+        assertEquals(SUB_URL, servers.first { it.host == vless.host }.subscriptionUrl)
+        assertEquals(SUB_URL, dao.getSubscriptionsOnce().single().url)
+        assertEquals(StorageState.ENCRYPTED, cipher.state())
+
+        val settings = VpnPreferencesStore(context)
+        assertEquals(snapshot, settings.loadActiveTunnelSnapshot())
+        assertEquals(SUB_URL, settings.loadSettings().activeSubscriptionUrl)
+        assertEquals("the downloaded list is kept, encrypted", downloadedList, SubscriptionCache.read(context, SUB_URL))
+        assertTrue(cipher.isSealedFile(cacheFiles().single()))
+
+        // While the app is still running, which is when the old text would linger in the database's log.
+        flushSettings()
+        for (secret in secrets) assertEquals("$secret left behind while running", emptyList<String>(), filesContaining(secret))
+        closeAll()
+        for (secret in secrets) assertEquals("$secret left behind on disk", emptyList<String>(), filesContaining(secret))
+
+        // The next start reads everything back.
+        val again = open(start()).vpnDao()
+        assertEquals(3, again.getAllServersOnce().size)
+        assertEquals(snapshot, VpnPreferencesStore(context).loadActiveTunnelSnapshot())
+    }
+
+    // ------------------------------------------------------------ trouble with the key
+
+    @Test
+    fun `servers whose key is gone are hidden, counted and kept until the user removes them`() = runBlocking {
+        useTheApp(open(start()))
+        closeAll()
+
+        keystore.key = null // for example, the app's files were copied to another phone
+        val cipher = start()
+        val db = open(cipher)
+        val dao = db.vpnDao()
+        assertTrue(dao.getAllServersOnce().isEmpty())
+        assertTrue(dao.getSubscriptionsOnce().isEmpty())
+        assertNull(VpnPreferencesStore(context).loadActiveTunnelSnapshot())
+        assertNull(SubscriptionCache.read(context, SUB_URL))
+
+        val report = withTimeout(10_000) { db.protection().report.first { it.unreadableServers == 3 && it.unreadableSubscriptions == 1 } }
+        assertEquals(StorageState.KEY_UNREADABLE, report.state)
+        assertEquals(4, report.unreadable)
+        assertEquals("nothing was deleted", 3, db.storedDao().getAllServersOnce().size)
+        assertEquals(1, cacheFiles().size)
+
+        // The app still works: a server added now is kept and can be used.
+        dao.insertServer(trojan.copy(host = "added-later.example.org"))
+        assertEquals(listOf("added-later.example.org"), dao.getAllServersOnce().map { it.host })
+
+        // The user gives the old ones up.
+        assertEquals(4, db.protection().removeUnreadable())
+        assertEquals(StorageState.ENCRYPTED, cipher.state())
+        assertEquals(listOf("added-later.example.org"), dao.getAllServersOnce().map { it.host })
+        assertEquals(1, db.storedDao().getAllServersOnce().size)
+        assertTrue("what was added meanwhile is encrypted now", db.storedDao().getAllServersOnce().single().uuidOrPassword.startsWith("nvpn:sealed:v1:"))
+        assertTrue(cacheFiles().isEmpty())
+        assertFalse(settingsFile().contains("snap_xray_json"))
+        val after = withTimeout(10_000) { db.protection().report.first { it.unreadable == 0 && it.state == StorageState.ENCRYPTED } }
+        assertEquals(0, after.unreadableServers)
+    }
+
+    @Test
+    fun `a server with one damaged secret is hidden whole, never shown with a blank password`() = runBlocking {
+        val first = open(start())
+        first.vpnDao().insertServers(listOf(trojan, vless))
+        val row = first.storedDao().getAllServersOnce().first { it.host == trojan.host }
+        first.storedDao().updateServer(row.copy(uuidOrPassword = row.uuidOrPassword.dropLast(6) + "AAAAAA"))
+        closeAll()
+
+        val db = open(start())
+        assertEquals(listOf(vless.host), db.vpnDao().getAllServersOnce().map { it.host })
+        assertEquals(listOf(vless.host), db.vpnDao().observeAllServers().first().map { it.host })
+        val report = withTimeout(10_000) { db.protection().report.first { it.unreadableServers == 1 } }
+        assertEquals("the key itself is fine", StorageState.ENCRYPTED, report.state)
+        assertEquals(KeyProtection.SECURE_HARDWARE, report.protection)
+        assertEquals(2, db.storedDao().getAllServersOnce().size)
+
+        assertEquals(1, db.protection().removeUnreadable())
+        assertEquals(listOf(vless.host), db.storedDao().getAllServersOnce().map { it.host })
+    }
+
+    @Test
+    fun `the report counts what cannot be opened without anyone looking at a list`() = runBlocking {
+        useTheApp(open(start()))
+        closeAll()
+
+        keystore.key = null
+        val db = open(start())
+        // Nothing has read the servers or the subscriptions in this run.
+        val report = withTimeout(10_000) { db.protection().report.first { it.unreadableServers == 3 && it.unreadableSubscriptions == 1 } }
+        assertEquals(StorageState.KEY_UNREADABLE, report.state)
+        assertEquals(4, report.unreadable)
+    }
+
+    @Test
+    fun `a keystore that fails for a while hides nothing for good`() = runBlocking {
+        useTheApp(open(start()))
+        closeAll()
+
+        keystore.failuresLeft = 1_000
+        val cipher = start()
+        val db = open(cipher)
+        val dao = db.vpnDao()
+        assertTrue(dao.getAllServersOnce().isEmpty())
+        assertEquals(StorageState.KEY_UNREADABLE, cipher.state())
+        assertEquals(3, db.storedDao().getAllServersOnce().size)
+        assertEquals("the saved list is not swept away while its key is out of reach", 1, cacheFiles().size)
+
+        // A list that is already on screen...
+        val onScreen = async { withTimeout(10_000) { dao.observeAllServers().first { it.size == 3 } } }
+
+        keystore.failuresLeft = 0
+        now += 61_000
+        // ...fills in by itself once something touches storage and finds the key is back.
+        assertEquals(3, dao.getAllServersOnce().size)
+        assertEquals(setOf(trojan.host, vless.host, socks.host), onScreen.await().map { it.host }.toSet())
+        assertEquals(snapshot, VpnPreferencesStore(context).loadActiveTunnelSnapshot())
+        assertEquals(downloadedList, SubscriptionCache.read(context, SUB_URL))
+    }
+
+    @Test
+    fun `on a phone without a working keystore everything works as it did before`() = runBlocking {
+        keystore.broken = true
+        val db = open(start())
+        val dao = db.vpnDao()
+        useTheApp(db)
+
+        assertEquals(TROJAN_PASSWORD, db.storedDao().getAllServersOnce().first { it.host == trojan.host }.uuidOrPassword)
+        assertEquals(3, dao.getAllServersOnce().size)
+        assertNotNull(dao.getSubscriptionByUrl(SUB_URL))
+        assertEquals(snapshot, VpnPreferencesStore(context).loadActiveTunnelSnapshot())
+        assertEquals(downloadedList, SubscriptionCache.read(context, SUB_URL))
+
+        dao.deleteServersBySubscription(SUB_URL)
+        assertEquals(listOf(socks.host), dao.getAllServersOnce().map { it.host })
+
+        val report = withTimeout(10_000) { db.protection().report.first() }
+        assertEquals(StorageState.KEYSTORE_UNAVAILABLE, report.state)
+        assertEquals(0, report.unreadable)
+    }
+
+    // ------------------------------------------------------------ settings file
+
+    @Test
+    fun `the running tunnel's configuration is encrypted in the settings file`() {
+        start()
+        val settings = VpnPreferencesStore(context)
+        settings.saveActiveTunnelSnapshot(snapshot)
+        settings.saveSettings(AppSettingsState(activeSubscriptionUrl = SUB_URL))
+
+        assertTrue(settingsFile().getString("snap_xray_json", "")!!.startsWith("nvpn:sealed:v1:"))
+        assertTrue(settingsFile().getString("active_sub_url", "")!!.startsWith("nvpn:sealed:v1:"))
+        assertFalse(settingsFile().all.toString().contains(TROJAN_PASSWORD))
+        assertFalse(settingsFile().all.toString().contains(SUBSCRIPTION_TOKEN))
+
+        assertEquals(snapshot, VpnPreferencesStore(context).loadActiveTunnelSnapshot())
+        assertEquals(SUB_URL, VpnPreferencesStore(context).loadSettings().activeSubscriptionUrl)
+    }
+
+    @Test
+    fun `a configuration that cannot be opened counts as no configuration`() {
+        start()
+        VpnPreferencesStore(context).saveActiveTunnelSnapshot(snapshot)
+
+        keystore.key = null
+        start()
+        val settings = VpnPreferencesStore(context)
+        assertNull("nothing to reconnect with", settings.loadActiveTunnelSnapshot())
+        assertTrue("it is not deleted by looking at it", settingsFile().contains("snap_xray_json"))
+
+        settings.dropUnreadable()
+        assertFalse(settingsFile().contains("snap_xray_json"))
+        assertFalse(settingsFile().contains("snap_host"))
+    }
+
+    @Test
+    fun `saving settings while the key is out of reach does not destroy the subscription link`() {
+        start()
+        VpnPreferencesStore(context).saveSettings(AppSettingsState(activeSubscriptionUrl = SUB_URL))
+        val stored = settingsFile().getString("active_sub_url", "")!!
+
+        keystore.failuresLeft = 1_000
+        start()
+        val settings = VpnPreferencesStore(context)
+        val loaded = settings.loadSettings()
+        assertEquals("it cannot be opened, so it reads as none", "", loaded.activeSubscriptionUrl)
+        settings.saveSettings(loaded.copy(ipv6Enabled = true)) // the user changes something else
+        assertEquals("the stored link is untouched", stored, settingsFile().getString("active_sub_url", ""))
+
+        keystore.failuresLeft = 0
+        now += 61_000
+        assertEquals(SUB_URL, VpnPreferencesStore(context).loadSettings().activeSubscriptionUrl)
+        assertTrue(VpnPreferencesStore(context).loadSettings().ipv6Enabled)
+
+        // A link the user sets, or removes, is stored as always.
+        settings.saveSettings(loaded.copy(activeSubscriptionUrl = OTHER_URL))
+        assertEquals(OTHER_URL, VpnPreferencesStore(context).loadSettings().activeSubscriptionUrl)
+        settings.saveSettings(loaded.copy(activeSubscriptionUrl = ""))
+        assertEquals("", settingsFile().getString("active_sub_url", "x"))
+    }
+
+    // ------------------------------------------------------------ downloaded lists
+
+    @Test
+    fun `a downloaded server list is encrypted on disk and goes when its subscription goes`() {
+        val cipher = start()
+        SubscriptionCache.save(context, SUB_URL, downloadedList)
+        val file = cacheFiles().single()
+        assertTrue(cipher.isSealedFile(file))
+        assertFalse(String(file.readBytes(), Charsets.ISO_8859_1).contains(TROJAN_PASSWORD))
+        assertFalse("the link is not in the file's name", file.name.contains("SUBSCRIPTION"))
+        assertEquals(downloadedList, SubscriptionCache.read(context, SUB_URL))
+        assertEquals("the link is trimmed the same way on both sides", downloadedList, SubscriptionCache.read(context, "  $SUB_URL "))
+        assertNull(SubscriptionCache.read(context, OTHER_URL))
+
+        SubscriptionCache.delete(context, SUB_URL)
+        assertTrue(cacheFiles().isEmpty())
+        assertNull(SubscriptionCache.read(context, SUB_URL))
+    }
+
+    @Test
+    fun `the sweep encrypts lists stored in the clear and removes the ones nobody needs`() {
+        // Left by an earlier version: two lists in the clear, one of them for a subscription that is gone.
+        keystore.broken = true
+        start()
+        SubscriptionCache.save(context, SUB_URL, downloadedList)
+        SubscriptionCache.save(context, "https://gone.example.org/sub", downloadedList)
+        val later = System.currentTimeMillis() + 10 * 60_000
+        assertEquals("nothing is touched while encryption is not working", 0, SubscriptionCache.sweep(context, listOf(SUB_URL), later))
+        assertEquals(2, cacheFiles().size)
+
+        keystore.broken = false
+        val cipher = start()
+        SubscriptionCache.save(context, OTHER_URL, downloadedList) // written encrypted by this version
+        File(File(context.filesDir, "nothing_cache"), "sub_half-written.txt.tmp").writeText("vless://x")
+        assertEquals(4, cacheFiles().size)
+
+        // Straight away, only the list that is still needed is dealt with: a file written a moment
+        // ago may belong to a subscription that is being added.
+        assertEquals(1, SubscriptionCache.sweep(context, listOf(SUB_URL, OTHER_URL)))
+        assertEquals(4, cacheFiles().size)
+        assertTrue(cipher.isSealedFile(SubscriptionCache.fileFor(context, SUB_URL)))
+
+        assertEquals(2, SubscriptionCache.sweep(context, listOf(SUB_URL, OTHER_URL), later))
+        assertEquals(
+            setOf(SubscriptionCache.fileFor(context, SUB_URL).name, SubscriptionCache.fileFor(context, OTHER_URL).name),
+            cacheFiles().map { it.name }.toSet()
+        )
+        assertTrue(cacheFiles().all { cipher.isSealedFile(it) })
+        assertEquals("the list from the earlier version is still there", downloadedList, SubscriptionCache.read(context, SUB_URL))
+        assertEquals(downloadedList, SubscriptionCache.read(context, OTHER_URL))
+        assertEquals("nothing left to do", 0, SubscriptionCache.sweep(context, listOf(SUB_URL, OTHER_URL), later))
+    }
+
+    private companion object {
+        const val TROJAN_PASSWORD = "TROJAN-PASSWORD-9f31c2"
+        const val VLESS_ID = "0f6a7e1c-5b1d-4c9e-9f0a-3d2b1c0e9a8b"
+        const val SOCKS_PASSWORD = "SOCKS-PASSWORD-1c2d3e"
+        const val SUBSCRIPTION_TOKEN = "SUBSCRIPTION-TOKEN-424242"
+        const val SUB_URL = "https://sub.example.net/api/v1/client/subscribe?token=$SUBSCRIPTION_TOKEN"
+        const val OTHER_URL = "https://other.example.net/list.txt"
+    }
+}

@@ -32,13 +32,18 @@ how a VPN works), and problems in Xray-core itself, which should go to
 | Another app on the phone using or probing the proxy | In VPN mode the core opens no listening port while connected. Server tests open a port on this phone only, for a few seconds. |
 | Traffic outside the tunnel when the VPN drops | Android's Always-on VPN with *Block connections without VPN*. The app reports what Android says while connected. |
 | IPv6 going around the tunnel | IPv6 is routed into the tunnel and dropped there unless you turn IPv6 on. |
+| A copy of the app's files in the wrong hands (taken with a backup tool, from a computer the phone trusted, or from its storage) | Server passwords, IDs and keys, share links, subscription links, the running tunnel's configuration and downloaded server lists are encrypted with AES-256-GCM. The key is wrapped by a key that is generated in the Android Keystore and cannot be exported, so the files alone do not open them. Server addresses and names are not encrypted. App data is also excluded from Android backup and device-to-device transfer. |
 | A tampered build dependency | The Xray core and the map data are downloaded at pinned versions and checked against SHA-256 values in this repository. The build fails on a mismatch. |
 
 ## What it does not defend against
 
 - **The server operator.** They see where your traffic goes. Use a server you trust.
-- **A compromised phone.** Root access or malware on the phone defeats any VPN app. Servers and
-  their passwords are stored in the app's private storage without extra encryption.
+- **A compromised phone.** Root access or malware on the phone defeats any VPN app. Saved
+  passwords and keys are encrypted, but the key is used through the Android Keystore without asking
+  for your fingerprint or PIN (the VPN has to reconnect by itself), so software running as the app
+  or as root on an unlocked phone can have them decrypted.
+- **Someone who can change the app's files.** The encryption keeps saved values secret. It does not
+  stop a person who can already write to the app's private storage from adding or swapping servers.
 - **Being identified as a VPN user.** Some networks can tell that a VPN is in use.
 - **Apps you exclude.** Split tunneling sends the apps or addresses you choose around the tunnel.
 - **The app's own requests.** Subscription downloads and lookups go outside the tunnel. See

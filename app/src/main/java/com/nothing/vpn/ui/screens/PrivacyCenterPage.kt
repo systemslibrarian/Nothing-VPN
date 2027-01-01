@@ -41,6 +41,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nothing.vpn.BuildConfig
 import com.nothing.vpn.data.AppSettingsState
 import com.nothing.vpn.data.ServerEntity
+import com.nothing.vpn.data.StorageReport
 import com.nothing.vpn.ui.components.NothingAlert
 import com.nothing.vpn.ui.components.NothingAlertKind
 import com.nothing.vpn.ui.components.NothingDottedDivider
@@ -108,8 +109,10 @@ internal fun PrivacyCenterPage(
     server: ServerEntity?,
     serverConfigJson: String?,
     exitCheck: ExitCheck,
+    storage: StorageReport?,
     onUpdateSettings: ((AppSettingsState) -> AppSettingsState) -> Unit,
     onRunExitCheck: () -> Unit,
+    onRemoveUnreadable: () -> Unit,
     onOpenSystemVpnSettings: () -> Unit,
     onOpenSplitTunneling: () -> Unit,
     onOpenServerProfile: () -> Unit
@@ -141,7 +144,7 @@ internal fun PrivacyCenterPage(
         }
     }
 
-    val sections = remember(settings, connected, androidReport, server, serverConfigJson, exitCheck, privateDns, tick) {
+    val sections = remember(settings, connected, androidReport, server, serverConfigJson, exitCheck, privateDns, storage, tick) {
         PrivacyReport.build(
             PrivacyInputs(
                 settings = settings,
@@ -152,7 +155,8 @@ internal fun PrivacyCenterPage(
                 serverConfigJson = serverConfigJson,
                 exitCheck = exitCheck,
                 networkKey = NetworkIdentity.current(ctx),
-                strictPrivateDns = privateDns
+                strictPrivateDns = privateDns,
+                storage = storage
             )
         )
     }
@@ -173,13 +177,22 @@ internal fun PrivacyCenterPage(
     )
 
     var confirmEraseHistory by remember { mutableStateOf(false) }
+    var confirmRemoveUnreadable by remember { mutableStateOf(false) }
     sections.forEach { section ->
         SettingsSectionHeader(section.title)
         FeatureCard(contentPadding = 0.dp) {
             section.rows.forEachIndexed { index, row ->
+                // Removing unreadable servers cannot be undone, so that row asks first too.
+                val removing = row.action == PrivacyAction.REMOVE_UNREADABLE || row.action == PrivacyAction.RESET_STORAGE_KEY
                 PrivacyRowView(
                     row = row,
-                    confirming = row.toggle == PrivacyToggle.USAGE_HISTORY && confirmEraseHistory,
+                    confirming = (row.toggle == PrivacyToggle.USAGE_HISTORY && confirmEraseHistory) ||
+                        (removing && confirmRemoveUnreadable),
+                    confirmLabel = when (row.action) {
+                        PrivacyAction.REMOVE_UNREADABLE -> "Remove for good"
+                        PrivacyAction.RESET_STORAGE_KEY -> "Make a new key"
+                        else -> "Erase and turn off"
+                    },
                     onToggle = { on ->
                         when (row.toggle) {
                             PrivacyToggle.ONLINE_LOOKUPS -> onUpdateSettings { it.copy(onlineLookups = on) }
@@ -192,16 +205,25 @@ internal fun PrivacyCenterPage(
                         }
                     },
                     onConfirm = {
-                        confirmEraseHistory = false
-                        onUpdateSettings { it.copy(usageHistoryEnabled = false) }
+                        if (removing) {
+                            confirmRemoveUnreadable = false
+                            onRemoveUnreadable()
+                        } else {
+                            confirmEraseHistory = false
+                            onUpdateSettings { it.copy(usageHistoryEnabled = false) }
+                        }
                     },
-                    onCancel = { confirmEraseHistory = false },
+                    onCancel = {
+                        confirmEraseHistory = false
+                        confirmRemoveUnreadable = false
+                    },
                     onAction = {
                         when (row.action) {
                             PrivacyAction.OPEN_VPN_SETTINGS -> onOpenSystemVpnSettings()
                             PrivacyAction.OPEN_SPLIT_TUNNELING -> onOpenSplitTunneling()
                             PrivacyAction.OPEN_SERVER_PROFILE -> onOpenServerProfile()
                             PrivacyAction.RUN_EXIT_CHECK -> onRunExitCheck()
+                            PrivacyAction.REMOVE_UNREADABLE, PrivacyAction.RESET_STORAGE_KEY -> confirmRemoveUnreadable = true
                             null -> Unit
                         }
                     }
@@ -332,6 +354,7 @@ private fun ModeBullet(text: String, color: Color) {
 private fun PrivacyRowView(
     row: PrivacyRow,
     confirming: Boolean,
+    confirmLabel: String,
     onToggle: (Boolean) -> Unit,
     onConfirm: () -> Unit,
     onCancel: () -> Unit,
@@ -384,7 +407,7 @@ private fun PrivacyRowView(
                 horizontalArrangement = Arrangement.spacedBy(NothingSpace.Sm)
             ) {
                 FeatureButton(
-                    label = "Erase and turn off",
+                    label = confirmLabel,
                     onClick = onConfirm,
                     modifier = Modifier.weight(1f),
                     testTag = "btn_confirm_${row.id}"

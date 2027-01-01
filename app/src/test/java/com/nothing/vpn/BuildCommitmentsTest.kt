@@ -152,6 +152,31 @@ class BuildCommitmentsTest {
         }
     }
 
+    // ------------------------------------------------------------ storage
+
+    @Test
+    fun `saved servers reach storage only through the layer that encrypts them`() {
+        val files = sources()
+        fun users(marker: String) = files.filter { it.readText().contains(marker) }.map { it.name }.sorted()
+
+        // The tables as they are stored can be reached from two files: the one that defines the
+        // database, and the layer that encrypts on the way in and decrypts on the way out.
+        assertEquals(listOf("SealedVpnDao.kt", "VpnModels.kt"), users("StoredVpnDao"))
+        assertEquals(listOf("VpnModels.kt"), users("storedDao()"))
+        assertEquals(listOf("VpnModels.kt"), users("vpn_servers"))
+        assertEquals(listOf("VpnModels.kt"), users("vpn_subscriptions"))
+
+        // The settings file that holds the subscription link and the tunnel's configuration has
+        // one owner, and so has the folder of downloaded server lists.
+        assertEquals(listOf("VpnModels.kt"), users("\"v2ray_vpn_prefs\""))
+        assertEquals(listOf("SubscriptionCache.kt"), users("\"nothing_cache\""))
+
+        // The privacy notice says what is encrypted, with what, and what is not.
+        listOf("AES-256-GCM", "Android Keystore", "addresses, ports, names", "Not encrypted").forEach { phrase ->
+            assertTrue("PRIVACY.md should say: $phrase", privacyNotice.contains(phrase))
+        }
+    }
+
     @Test
     fun `there is no analytics, advertising or crash reporting code`() {
         val markers = listOf(

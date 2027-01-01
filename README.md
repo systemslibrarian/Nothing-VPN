@@ -24,6 +24,7 @@ It is built to show its work. There is no account, no backend and no tracking, a
 - Add servers by subscription link, pasted link, QR code or file
 - **Privacy Center**: every protection on one page, each labelled with where the answer comes from (Android, your settings, the server's configuration, how the app is built, or a test)
 - **Server protection**: how each server's link is encrypted, worked out from its actual configuration, with a warning on any server that does not encrypt the tunnel
+- Saved server passwords, keys and links are encrypted on the phone, with a key held by the Android Keystore
 - Kill switch through Android's Always-on VPN, ad and tracker blocking, custom DNS
 - Choose which apps use the VPN (split tunneling)
 - Usage history (off unless you turn it on), home-screen widget and quick-settings tile
@@ -53,7 +54,9 @@ Requires Android 7.0 or newer.
 ## Privacy and security
 
 - **No account, no backend, no analytics, no ads.** The app talks to your servers and to a short, documented list of services.
-- **One switch for maximum privacy.** Settings › Privacy Center › *Switch to maximum privacy* turns off every optional lookup and anything that weakens the tunnel, and lists what it will change first.
+- **Private from the first start.** A new install looks nothing up about you or your servers until you turn lookups on, keeps no history, and starts in the *Maximum privacy* mode.
+- **One switch back to maximum privacy.** Settings › Privacy Center › *Switch to maximum privacy* turns off every optional lookup and anything that weakens the tunnel, and lists what it will change first.
+- **Saved secrets are encrypted.** Server passwords, keys, share links and subscription links are encrypted before they are stored, with a key that stays in the Android Keystore. Server addresses and names are not encrypted, and none of this stops someone who holds the phone unlocked. Privacy Center shows the state.
 - **Honest status.** The app is kept out of its own tunnel, so it cannot run a leak test from the inside, and it does not pretend to. A line says *Passed* only when a test produced that result.
 - **Certificates are always checked.** A server link that asks to skip the check is imported with the check left on.
 - **No silent downgrade.** The app never picks an unencrypted server for you while you have an encrypted one.
@@ -116,10 +119,11 @@ What is still open, most important first:
 1. **Choose a licence.** See [Licence](#licence). Publishing and packaging the app depend on it.
 2. **Publish a release through the workflow for the first time.** Its tests, lint and builds now run on GitHub for every pull request and every push to `main`. The release path has not run yet: signing with a real release key, the check that refuses a debug-signed release, the provenance attestation and the published GitHub Release. Add the signing secrets listed at the top of `.github/workflows/android.yml`, push a version tag, and confirm the published files verify as [SECURITY.md](SECURITY.md) describes.
 3. **Turn on private vulnerability reporting** in the repository's settings, under Code security. [SECURITY.md](SECURITY.md) asks reporters to use it.
-4. **Test on real phones with real servers.** Work through [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md) with one server of each type. The newest changes have so far been exercised on an emulator through a local SOCKS proxy.
-5. **Decide the default for online lookups.** They are on by default and can be switched off in Privacy Center. Off by default would be more private, at the cost of an emptier home screen and map until they are turned on.
-6. **Work through the engineering backlog.** Encrypt saved server credentials with the Android Keystore. Move the interface text into string resources so the app can be translated. Split the largest source files. Add Gradle dependency verification. Check the new pages with a screen reader.
-7. **Decide on the name.** The app is not affiliated with Nothing Technology Limited, and a name of its own would avoid confusion.
+4. **Test on real phones with real servers.** Work through [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md) with one server of each type. The newest changes have so far been exercised on an emulator through a local SOCKS proxy. That includes the encryption of saved servers, which the emulator's keystore does in software: a phone whose keystore uses separate hardware has not been tried yet.
+5. **Make Always-on VPN wait for the network after a restart.** When Android starts the VPN before the phone has a network, the app's one connection check fails and the VPN stays off until you open the app. Seen on an emulator that has no lock screen, in about half of the restarts.
+6. **Show a server's own name when its location is unknown.** With lookups off, a server whose name does not mention a country is listed as *Unknown*, with its address underneath.
+7. **Work through the engineering backlog.** Move the interface text into string resources so the app can be translated. Split the largest source files. Add Gradle dependency verification. Check the new pages with a screen reader.
+8. **Decide on the name.** The app is not affiliated with Nothing Technology Limited, and a name of its own would avoid confusion.
 
 ## Disclaimer
 
