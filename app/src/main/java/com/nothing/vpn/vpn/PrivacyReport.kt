@@ -144,7 +144,9 @@ data class PrivacyInputs(
 enum class SecurityMode(val title: String, val summary: String) {
     MAXIMUM_PRIVACY(
         "Maximum privacy",
-        "Everything goes through the tunnel, nothing about your sessions is kept, and the app makes no optional requests."
+        "While connected, every other app is sent through the VPN, with no exceptions for apps or the local network. " +
+            "No connection history is kept and online lookups are off. " +
+            "The app's own requests, such as subscription updates, go outside the tunnel."
     ),
     EVERYDAY(
         "Everyday protection",
@@ -617,22 +619,23 @@ object PrivacyReport {
 
     private fun deviceRows(inputs: PrivacyInputs): List<PrivacyRow> {
         val settings = inputs.settings
-        val lookupHosts = PrivacySwitches.LOOKUP_HOSTS.sorted().joinToString(", ")
+        val lookupHosts = PrivacySwitches.ADDRESS_LOOKUP_HOSTS.sorted().joinToString(", ")
+        val speedHosts = PrivacySwitches.SPEED_TEST_HOSTS.sorted().joinToString(", ")
         return listOf(
             if (settings.onlineLookups) {
                 PrivacyRow(
                     id = "lookups", title = "Online lookups", state = CheckState.ENABLED, tone = ProfileTone.WARNING,
                     evidence = Evidence.SETTINGS, toggle = PrivacyToggle.ONLINE_LOOKUPS,
                     detail = "To show your address, place servers on the map and rank them, the app sends your public " +
-                        "address and your servers' addresses to $lookupHosts, and measures your connection against " +
-                        "speed.cloudflare.com. These requests go outside the tunnel."
+                        "address and your servers' addresses to $lookupHosts, and downloads a test file from " +
+                        "$speedHosts, directly and through servers being ranked. The direct requests go outside the tunnel."
                 )
             } else {
                 PrivacyRow(
                     id = "lookups", title = "Online lookups", state = CheckState.OFF, tone = ProfileTone.GOOD,
                     evidence = Evidence.SETTINGS, toggle = PrivacyToggle.ONLINE_LOOKUPS,
-                    detail = "The app does not look up your address or your servers' locations. " +
-                        "A location is shown only when a subscription names it."
+                    detail = "The app does not look up your address or your servers' locations and runs no speed " +
+                        "tests. A location is shown only when a subscription names it."
                 )
             },
             if (settings.usageHistoryEnabled) {
@@ -655,7 +658,7 @@ object PrivacyReport {
                     tone = ProfileTone.WARNING, evidence = Evidence.SETTINGS,
                     toggle = PrivacyToggle.PLAIN_HTTP_SUBSCRIPTIONS,
                     detail = "Subscription links may use unencrypted HTTP. Anyone on the network can read your server list " +
-                        "and replace it with their own."
+                        "and replace it with their own. An HTTPS link is still never redirected to plain HTTP."
                 )
             } else {
                 PrivacyRow(

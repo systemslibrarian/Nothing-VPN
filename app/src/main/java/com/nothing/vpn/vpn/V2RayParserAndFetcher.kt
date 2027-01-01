@@ -998,7 +998,8 @@ class V2RayParserAndFetcher {
 
         val speedTask = async(Dispatchers.IO) {
             val speedMap = mutableMapOf<String, Double>()
-            if (context != null && verified.isNotEmpty() && !nativeUnavailable) {
+            // With online lookups off no speed is measured, and earlier figures are left as they are.
+            if (context != null && verified.isNotEmpty() && !nativeUnavailable && PrivacySwitches.onlineLookups) {
                 val baselineMbps = baselineJob?.await() ?: 0.0
                 val acceptTargetMbps = if (baselineMbps > 0.0) {
                     baselineMbps * ThroughputProbe.ACCEPT_BASELINE_FRACTION

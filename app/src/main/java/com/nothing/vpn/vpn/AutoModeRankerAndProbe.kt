@@ -111,7 +111,7 @@ data class ExitInfo(val ip: String, val country: String, val countryCode: String
 
 object ThroughputProbe {
 
-    private const val PROBE_URL = "https://speed.cloudflare.com/__down?bytes=1500000"
+    internal const val PROBE_URL = "https://speed.cloudflare.com/__down?bytes=1500000"
     private const val MAX_PROBE_MILLIS = 2_600L
     const val ACCEPT_BASELINE_FRACTION = 0.70
 
@@ -153,6 +153,9 @@ object ThroughputProbe {
         parser: V2RayParserAndFetcher,
         settings: AppSettingsState
     ): Double {
+        // The download goes through the server, but it is still a request to a third party that
+        // the Online lookups switch promises not to make.
+        if (!PrivacySwitches.onlineLookups) return 0.0
         val socksPort = findFreePort() ?: return 0.0
         val baseJson = parser.resolveConfigJson(server)
         val socksConfig = buildSocksProbeConfig(
