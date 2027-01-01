@@ -56,6 +56,8 @@ how a VPN works), and problems in Xray-core itself, which should go to
 
 Root mode and proxy-only mode are outside these guarantees. Root mode is compiled out of every
 build unless the person building it opts in, and Privacy Center shows both as weakening the tunnel.
+In a build with root mode, a VPN that starts by itself makes a single attempt: it does not wait for
+a network or for the server, and stays off when that attempt fails.
 
 ## Checking a release
 

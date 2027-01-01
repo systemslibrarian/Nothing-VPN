@@ -6,12 +6,19 @@ import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
 /**
- * Why a start that nobody is watching has not connected yet.
+ * Why a start that nobody is watching has not connected yet. One of these is set for as long as
+ * such a start is under way, from the moment it is accepted until it has connected or ended.
  *
  * @property notice the short form, for the notification
  * @property explanation the sentence shown in the app
  */
 enum class StartupWait(val notice: String, val explanation: String) {
+    /** The tunnel is being set up and checked for the first time. Nothing has gone wrong. */
+    STARTING(
+        notice = "Checking the connection",
+        explanation = "The VPN started by itself and is checking that the server answers."
+    ),
+
     /** The saved connection is encrypted and Android's keystore is not handing over the key yet. */
     KEYSTORE(
         notice = "Waiting for Android's keystore",
@@ -28,6 +35,15 @@ enum class StartupWait(val notice: String, val explanation: String) {
     SERVER(
         notice = "No answer from the server yet. Trying again.",
         explanation = "The server is not answering yet. The VPN keeps trying until it does."
+    ),
+
+    /**
+     * The check got no answer, and Android says the network wants a sign-in first (a hotel or
+     * café Wi-Fi). Then the server is not the one to blame.
+     */
+    SIGN_IN(
+        notice = "This network needs a sign-in",
+        explanation = "This network wants you to sign in before it goes online. The VPN connects by itself after that."
     )
 }
 
@@ -50,7 +66,8 @@ internal interface Waiter {
  * missed, which is the case that matters at boot, when the network arrives while a check is running.
  *
  * @param now a clock that keeps counting while the phone sleeps, so a wait that was slept through
- * ends as soon as the phone wakes
+ * ends soon after the phone wakes: at once if its time was up when the phone went to sleep, and
+ * otherwise after at most one more pause, because the thread's own timer stands still in sleep
  */
 internal class WakeSignal(private val now: () -> Long = { System.nanoTime() / 1_000_000L }) : Waiter {
     private val lock = ReentrantLock()
@@ -105,8 +122,11 @@ internal class SavedTunnelWait(
     fun untilReadable(): SavedTunnel? {
         var asked = 0
         while (true) {
-            if (replaced()) return null
+            // The note is taken before looking whether this start was replaced. The other way
+            // round, a cancel that arrives between the two would be counted in the note already
+            // and looked for no more, and the wait would run its full length before noticing.
             val mark = waiter.mark()
+            if (replaced()) return null
             val saved = read(true)
             if (saved !is SavedTunnel.Locked) return saved
             asked++
@@ -139,6 +159,8 @@ internal class SavedTunnelWait(
  * @param replaced true once this start was cancelled or another one took its place
  * @param onWait called each time it starts to wait, with the reason, how many checks have failed
  * in a row, and how long it will wait at most
+ * @param needsSignIn whether Android says the network wants a sign-in before it goes online; asked
+ * after a check got no answer, to say why
  */
 internal class LiveCheck(
     private val hasNetwork: () -> Boolean,
@@ -146,7 +168,8 @@ internal class LiveCheck(
     private val coreRunning: () -> Boolean,
     private val replaced: () -> Boolean,
     private val waiter: Waiter,
-    private val onWait: (wait: StartupWait, failures: Int, millis: Long) -> Unit = { _, _, _ -> }
+    private val onWait: (wait: StartupWait, failures: Int, millis: Long) -> Unit = { _, _, _ -> },
+    private val needsSignIn: () -> Boolean = { false }
 ) {
     /**
      * @return how long the check that succeeded took, or 0 when the start was replaced or the
@@ -155,9 +178,10 @@ internal class LiveCheck(
     fun untilLive(): Long {
         var failures = 0
         while (true) {
-            if (replaced() || !coreRunning()) return 0L
-            // Taken before looking at the network, so that a network arriving from here on ends the wait.
+            // Taken before looking at anything, so that whatever changes from here on ends the
+            // wait: a network arriving, or this start being cancelled or replaced.
             val mark = waiter.mark()
+            if (replaced() || !coreRunning()) return 0L
             if (!hasNetwork()) {
                 failures = 0
                 onWait(StartupWait.NETWORK, 0, NO_NETWORK_RECHECK_MILLIS)
@@ -169,7 +193,7 @@ internal class LiveCheck(
             if (replaced() || !coreRunning()) return 0L
             failures++
             val pause = pauseAfter(failures)
-            onWait(StartupWait.SERVER, failures, pause)
+            onWait(if (needsSignIn()) StartupWait.SIGN_IN else StartupWait.SERVER, failures, pause)
             // Woken early means something changed, such as a network arriving: start the intervals again.
             if (waiter.await(mark, pause)) failures = 0
         }

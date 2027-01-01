@@ -28,6 +28,7 @@ import com.nothing.vpn.vpn.FailoverPolicy
 import com.nothing.vpn.vpn.NetworkIdentity
 import com.nothing.vpn.vpn.NothingJobScheduler
 import com.nothing.vpn.vpn.PlainHttpBlockedException
+import com.nothing.vpn.vpn.StartupWait
 import com.nothing.vpn.vpn.V2RayParserAndFetcher
 import com.nothing.vpn.vpn.XrayProbeResult
 import com.nothing.vpn.vpn.XrayVpnService
@@ -65,6 +66,14 @@ enum class VpnScreen {
 
 enum class AddServerRequest { MENU, SUBSCRIPTION, MANUAL }
 
+/**
+ * This state as the screens show it while the service says that a start nobody asked for from the
+ * app is under way ([wait] is what it is doing): connecting, at the last stage. Unchanged when
+ * there is no such start, and when the app already shows a connection or one of its own in the making.
+ */
+internal fun ConnectionTelemetryState.withStartupWait(wait: StartupWait?): ConnectionTelemetryState =
+    if (wait == null || isConnected || isConnecting) this else copy(isConnecting = true, connectingStage = 3)
+
 data class ConnectionTelemetryState(
     val isConnected: Boolean = false,
     val isConnecting: Boolean = false,
@@ -99,8 +108,22 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     private val _selectedCategory = MutableStateFlow(ServerCategory.ALL_KEY)
     val selectedCategory: StateFlow<String> = _selectedCategory.asStateFlow()
 
+    /** What the app itself has done: a connection it started, or one the service reported. */
     private val _telemetry = MutableStateFlow(ConnectionTelemetryState())
-    val telemetry: StateFlow<ConnectionTelemetryState> = _telemetry.asStateFlow()
+
+    /**
+     * What the screens show. A start by Android or at boot that has not connected yet shows as
+     * connecting for exactly as long as the service says it is under way. It is worked out from
+     * the service's own word each time, not copied once, so it can neither stay behind after
+     * that start is cancelled from the notification or the tile, nor be lost when something else
+     * in the app fails meanwhile.
+     */
+    val telemetry: StateFlow<ConnectionTelemetryState> =
+        combine(_telemetry, XrayVpnService.startupWait) { own, wait -> own.withStartupWait(wait) }
+            .stateIn(viewModelScope, SharingStarted.Eagerly, shown())
+
+    /** [telemetry] as it stands this instant, for the decisions the app takes itself. */
+    private fun shown(): ConnectionTelemetryState = _telemetry.value.withStartupWait(XrayVpnService.startupWait.value)
 
     private val _fetchingStatusMessage = MutableStateFlow("Auto configuring for you")
     val fetchingStatusMessage: StateFlow<String> = _fetchingStatusMessage.asStateFlow()
@@ -410,18 +433,6 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
-        viewModelScope.launch {
-            // A start nobody asked for from the app (Always-on VPN, boot) that is still waiting
-            // to connect shows as connecting. The slider then cancels it, instead of starting a
-            // second connection beside a tunnel that is already up and waiting.
-            XrayVpnService.startupWait.collect { wait ->
-                if (wait != null) {
-                    _telemetry.update { it.copy(isConnecting = true, connectingStage = 3) }
-                } else if (!XrayVpnService.isServiceRunning.value && XrayVpnService.connectStage.value == 0) {
-                    _telemetry.update { it.copy(isConnecting = false) }
-                }
-            }
-        }
     }
 
     suspend fun loadServerIpDetails(ip: String): com.nothing.vpn.vpn.ServerIpDetails? =
@@ -429,7 +440,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshRealPublicIp() {
         viewModelScope.launch {
-            val wasTunnelActive = _telemetry.value.isConnected || _telemetry.value.isConnecting
+            val wasTunnelActive = shown().let { it.isConnected || it.isConnecting }
             val proxyPort = if (_telemetry.value.isConnected && !_settings.value.tunMode) 10808 else null
             val info = fetcher.fetchDevicePublicIpInfo(socksProxyPort = proxyPort)
             val lookedUp = info !== com.nothing.vpn.vpn.PublicIpInfo.LOOKUPS_OFF
@@ -479,7 +490,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 delay(60_000L)
                 val current = _settings.value
                 if (!current.subAutoUpdate) continue
-                if (_telemetry.value.isConnecting || _currentScreen.value == VpnScreen.SPLASH_FETCHING) continue
+                if (shown().isConnecting || _currentScreen.value == VpnScreen.SPLASH_FETCHING) continue
 
                 val intervalMs = parseIntervalMillis(current.updateIntervalLabel)
                 val subs = dao.getSubscriptionsOnce()
@@ -592,7 +603,9 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleConnection() {
-        if (_telemetry.value.isConnecting) {
+        // Also while a start by Android or at boot is under way: the slider cancels it, instead
+        // of starting a second connection beside a tunnel that is already up and waiting.
+        if (shown().isConnecting) {
             connectJob?.cancel()
             connectJob = null
             _telemetry.update { it.copy(isConnecting = false, isConnected = false, connectingStage = 1) }
@@ -951,7 +964,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     dao.updateServerRank(id, index < 15, index + 1)
                 }
 
-                val busy = _telemetry.value.isConnected || _telemetry.value.isConnecting
+                val busy = shown().let { it.isConnected || it.isConnecting }
                 val current = dao.getAllServersOnce().firstOrNull { it.isSelected }
                 if (!busy && (current == null || current.id == initialSelectedId)) {
                     dao.clearSelection()
@@ -1403,7 +1416,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         // Switching history off also erases what was recorded: "off" should leave nothing behind.
         if (historyTurnedOff) com.nothing.vpn.data.UsageStore.clear(getApplication())
         if (lookupsChanged) refreshRealPublicIp()
-        if ((perAppChanged || routingChanged) && (_telemetry.value.isConnected || _telemetry.value.isConnecting)) {
+        if ((perAppChanged || routingChanged) && shown().let { it.isConnected || it.isConnecting }) {
             showMessage(
                 if (perAppChanged) "Reconnect to apply split tunneling"
                 else "Reconnect to apply settings"

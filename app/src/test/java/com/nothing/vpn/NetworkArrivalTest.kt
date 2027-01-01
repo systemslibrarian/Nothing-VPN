@@ -5,7 +5,9 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import androidx.test.core.app.ApplicationProvider
 import com.nothing.vpn.vpn.NetworkArrival
+import com.nothing.vpn.vpn.needsSignIn
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -80,5 +82,35 @@ class NetworkArrivalTest {
 
         // Nothing to listen to: starting and stopping do nothing, and the caller's own timer does the work.
         NetworkArrival(null) { }.apply { start(); stop() }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun wifiInfo() = connectivity.getNetworkInfo(ConnectivityManager.TYPE_WIFI)
+
+    @Test
+    fun `a network that wants a sign-in is told apart from one that is simply there`() {
+        val wifi = ShadowNetwork.newInstance(201)
+        shadowOf(connectivity).addNetwork(wifi, wifiInfo())
+
+        shadowOf(connectivity).setNetworkCapabilities(wifi, capabilities(validated = false))
+        assertFalse("not yet found to reach the internet is not the same as wanting a sign-in", needsSignIn(context))
+
+        val portal = capabilities(validated = false)
+        shadowOf(portal).addCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
+        shadowOf(connectivity).setNetworkCapabilities(wifi, portal)
+        assertTrue(needsSignIn(context))
+
+        // Signed in: Android takes the mark away.
+        shadowOf(connectivity).setNetworkCapabilities(wifi, capabilities(validated = true))
+        assertFalse(needsSignIn(context))
+
+        // The VPN's own network never counts, whatever it is marked with.
+        val vpn = ShadowNetwork.newInstance(202)
+        val vpnPortal = capabilities(validated = false)
+        shadowOf(vpnPortal).addCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
+        shadowOf(vpnPortal).addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+        shadowOf(connectivity).addNetwork(vpn, wifiInfo())
+        shadowOf(connectivity).setNetworkCapabilities(vpn, vpnPortal)
+        assertFalse(needsSignIn(context))
     }
 }

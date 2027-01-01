@@ -12,9 +12,9 @@ internal object TunnelControl {
     fun isRunning(): Boolean = XrayVpnService.isServiceRunning.value
 
     /**
-     * True while a start nobody asked for from the app (Always-on VPN, boot) is still waiting to
-     * connect. The VPN is switched on but nothing passes through it yet. A tap on the tile or the
-     * widget then cancels the wait, as it would end a connection.
+     * True while a start nobody asked for from the app (Always-on VPN, boot) is under way and has
+     * not connected yet. The VPN is switched on but nothing passes through it yet. A tap on the
+     * tile or the widget then cancels that start, as it would end a connection.
      */
     fun isWaiting(): Boolean = XrayVpnService.startupWait.value != null
 

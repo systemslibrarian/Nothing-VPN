@@ -60,8 +60,12 @@ Notable changes, newest first. Versions follow the release tags.
   waiting for, and each of them can cancel it. The tunnel is up while it waits for a network or for
   the server, so apps that use the VPN have no connection until the server answers, where before
   they went online without it. If Android's keystore is not ready to open the saved connection,
-  which can happen right after a restart, the VPN waits for it for up to five minutes. A connection
-  you start yourself is unchanged: one check, and a message if it fails.
+  which can happen right after a restart, the VPN waits for it for up to five minutes.
+  *Auto-connect on boot* gives the keystore a few seconds, then hands over to that wait, which
+  brings back the last connection. On a network that wants a sign-in first, such as a hotel's
+  Wi-Fi, the notification says so instead of blaming the server. A connection you start yourself
+  is unchanged: one check, and a message if it fails. Root mode is not covered: there a VPN that
+  starts by itself still makes one attempt.
 - **Subscription links must use HTTPS** unless you allow plain HTTP in Privacy Center. A redirect
   from HTTPS to HTTP is refused in every case, including when plain HTTP is allowed.
 - **Automatic choices never trade away encryption.** Failover and *Fastest server* do not pick an
@@ -96,6 +100,11 @@ Notable changes, newest first. Versions follow the release tags.
 
 ### Fixed
 
+- Disconnecting and connecting again straight away could leave the VPN off. The first command's
+  clean-up ran after the second had begun and ended the new connection.
+- A start that was turned away before it began, for want of the VPN permission or of a server
+  configuration, stopped the service without showing its notification. When the start came from
+  the tile, the widget or the phone's start, Android answered that by ending the app.
 - Updating no longer risks losing saved servers: database upgrades from versions 7 and 8 are
   migrated, and the schema is exported and tested.
 - Crashes on Android 7 from APIs that need a newer version.

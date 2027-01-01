@@ -54,9 +54,18 @@ packet capture (or the router's own) is needed for the lines marked **capture**.
       from the server yet. Trying again.* and other apps have no connectivity. Start the server:
       it connects by itself within about a minute.
 - [ ] While it waits: the slider in the app, *Disconnect* in the notification, the tile and the
-      widget each cancel it, and the VPN is then off.
+      widget each cancel it, and the VPN is then off. After cancelling from the notification with
+      the app open, the home screen shows the VPN as off, not *Connecting*.
+- [ ] Restart with Always-on VPN on a network that wants a sign-in (a hotel or café Wi-Fi): the
+      notification says *This network needs a sign-in*. Note whether the sign-in page can be
+      opened while the VPN waits. After signing in, it connects by itself.
+- [ ] Disconnect and connect again at once, several times, also while it says *Connecting*: the
+      last thing asked for is what happens, and a connection is never ended by an earlier
+      disconnect.
 - [ ] Restart with auto-connect on and Always-on off: reconnects after unlock, and waits in the
-      same way when there is no network yet.
+      same way when there is no network yet. On a phone with a lock screen, note whether the
+      notification says *Waiting for Android's keystore* before the first unlock, and that it
+      connects after it.
 - [ ] Connect from the app with the server stopped: one check, then an error. It does not keep
       trying.
 - [ ] With Always-on VPN on, crash the app (`adb shell am crash com.nothingvpn.app`): note

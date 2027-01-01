@@ -39,6 +39,24 @@ class UnattendedStartTest {
         val note: (StartupWait, Int, Long) -> Unit = { wait, failures, _ -> seen += wait to failures }
     }
 
+    /**
+     * A cancel at the worst moment: it has happened by the time the note for the next wait is
+     * taken, so it is counted in that note, and nothing changes afterwards to end the wait early.
+     */
+    private class CancelledAsTheNoteIsTaken : Waiter {
+        var cancelled = false
+        val pauses = mutableListOf<Long>()
+        override fun mark(): Long {
+            cancelled = true
+            return 1L
+        }
+
+        override fun await(mark: Long, millis: Long): Boolean {
+            pauses += millis
+            return false
+        }
+    }
+
     // ------------------------------------------------------------ checking the tunnel
 
     @Test
@@ -151,6 +169,44 @@ class UnattendedStartTest {
             ).untilLive()
         )
         assertTrue(second.pauses.isEmpty())
+    }
+
+    @Test
+    fun `a cancel that lands just as a wait is about to begin is not slept through`() {
+        val waiter = CancelledAsTheNoteIsTaken()
+        val delay = LiveCheck(
+            hasNetwork = { false },
+            probe = { error("there is no network to check through") },
+            coreRunning = { true },
+            replaced = { waiter.cancelled },
+            waiter = waiter
+        ).untilLive()
+
+        assertEquals(0L, delay)
+        assertTrue("it waited ${waiter.pauses} ms although the start had been cancelled", waiter.pauses.isEmpty())
+    }
+
+    @Test
+    fun `a network that wants a sign-in is named as the reason, not the server`() {
+        var signIn = true
+        var probes = 0
+        val waits = Waits()
+        val delay = LiveCheck(
+            hasNetwork = { true },
+            // After the second check the user signs in. The server is down all the same, then answers.
+            probe = { probes++; if (probes == 2) signIn = false; if (probes <= 3) -1L else 61L },
+            coreRunning = { true },
+            replaced = { false },
+            waiter = ScriptedWaiter(),
+            onWait = waits.note,
+            needsSignIn = { signIn }
+        ).untilLive()
+
+        assertEquals(61L, delay)
+        assertEquals(
+            listOf(StartupWait.SIGN_IN to 1, StartupWait.SERVER to 2, StartupWait.SERVER to 3),
+            waits.seen
+        )
     }
 
     @Test
@@ -277,6 +333,21 @@ class UnattendedStartTest {
             assertSame(hopeless, result)
             assertTrue(waiter.pauses.isEmpty())
         }
+    }
+
+    @Test
+    fun `a cancel that lands just as the wait for the keystore is about to begin is not slept through`() {
+        val waiter = CancelledAsTheNoteIsTaken()
+        var reads = 0
+        val saved = SavedTunnelWait(
+            read = { reads++; SavedTunnel.Locked("Netherlands") },
+            replaced = { waiter.cancelled },
+            waiter = waiter
+        ).untilReadable()
+
+        assertNull(saved)
+        assertEquals("the keystore is not asked for a start that was cancelled", 0, reads)
+        assertTrue("it waited ${waiter.pauses} ms although the start had been cancelled", waiter.pauses.isEmpty())
     }
 
     @Test

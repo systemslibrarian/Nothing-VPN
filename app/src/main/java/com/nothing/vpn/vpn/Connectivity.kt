@@ -22,6 +22,23 @@ fun hasInternet(context: Context): Boolean {
 }
 
 /**
+ * True when a network the phone is on wants a sign-in before it lets anything through, as the
+ * Wi-Fi of a hotel or a café does. Android finds that out itself and says so; this only asks it.
+ */
+fun needsSignIn(context: Context): Boolean {
+    val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+    return try {
+        cm.allNetworks.any { n ->
+            val c = cm.getNetworkCapabilities(n) ?: return@any false
+            c.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL) &&
+                !c.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        }
+    } catch (_: Exception) {
+        false
+    }
+}
+
+/**
  * Says when the phone gets a network it did not have, or when Android finds that one it had now
  * reaches the internet (after a sign-in page, for example). Used while the VPN waits to connect.
  *
