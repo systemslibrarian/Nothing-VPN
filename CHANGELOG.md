@@ -29,6 +29,14 @@ Notable changes, newest first. Versions follow the release tags.
 - **Online lookups** switch: turns off every request to the address and location services and every
   speed test, whether it would go out directly or through a server. One list of hosts decides what
   the switch covers, and it is enforced for every request the app makes.
+- **Saved servers are encrypted on the phone.** Server passwords, IDs and keys, full
+  configurations, share links, subscription links, the running tunnel's configuration and
+  downloaded server lists are encrypted with AES-256-GCM before they are stored. The key is wrapped
+  by a key that is generated in the Android Keystore and cannot be exported. Server addresses and
+  names are not encrypted. Privacy Center › *Saved servers* shows the state and where Android keeps
+  the key. What an earlier version stored unencrypted is encrypted the first time this version
+  starts. Nothing is ever deleted because a key could not be read: such servers are hidden, counted
+  in Privacy Center, and removed only if you choose to.
 - **Third-party notices** page in the app, available offline.
 - Certificate pinning from share links (`pcs`, `vcn`), and `wg://` and `socks5h://` links.
 - `PRIVACY.md`, `SECURITY.md`, `CONTRIBUTING.md`, `THIRD_PARTY_NOTICES.md` and a per-release
@@ -36,6 +44,10 @@ Notable changes, newest first. Versions follow the release tags.
 
 ### Changed
 
+- **Online lookups are off on a new install.** The app looks up nothing about your address or your
+  servers until you turn lookups on in Privacy Center, so a new install starts in the Maximum
+  privacy mode. If you update from a version in which lookups always ran, they stay on until you
+  switch them off.
 - **Connection history is off unless you turn it on.** If you already have history from an earlier
   version it stays on until you switch it off. Switching it off erases it.
 - **Subscription links must use HTTPS** unless you allow plain HTTP in Privacy Center. A redirect
@@ -48,6 +60,7 @@ Notable changes, newest first. Versions follow the release tags.
   not preview them.
 - App data is excluded from Android cloud backup and from device-to-device transfer. Use the
   app's export to move servers to a new phone.
+- The saved copy of a subscription's server list is removed when the subscription is removed.
 - The Settings pages open at the top and return to where you were.
 
 ### Security
@@ -61,7 +74,8 @@ Notable changes, newest first. Versions follow the release tags.
 - The core's access log is off in every build, and the core's log is off completely in release
   builds. Previously it was written to Android's system log.
 - The per-session key used for UDP is random. It was derived from a device identifier.
-- Root mode is compiled out unless the build opts in with `-ProotMode=true`.
+- Root mode is compiled out unless the build opts in with `-ProotMode=true`. In such a build, the
+  configuration file handed to Xray is deleted once Xray has started.
 - The Xray core and the map data are downloaded at pinned versions and checked against SHA-256
   values. Only the verified core is taken from `app/libs`.
 - Releases: GitHub Actions are pinned to commit hashes, the workflow token is read-only, the

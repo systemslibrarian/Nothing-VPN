@@ -101,6 +101,16 @@ class RootXrayCore(private val context: Context) {
         if (!bin.exists()) error("Xray binary (libxray.so) is not bundled in this build")
         dir.mkdirs()
         val cfg = File(dir, "config.json").apply { writeText(configJson) }
+        try {
+            launch(bin, cfg, mtu, ipv6)
+        } finally {
+            // Xray reads its configuration once, when it starts. The file holds the server's
+            // password or key, so it does not stay on disk any longer than that.
+            cfg.delete()
+        }
+    }
+
+    private fun launch(bin: File, cfg: File, mtu: Int, ipv6: Boolean) {
         RootShell.run(stopScript(dir), 20_000)
 
         val assets = (context.getExternalFilesDir("assets") ?: context.getDir("assets", 0)).absolutePath
@@ -164,6 +174,7 @@ class RootXrayCore(private val context: Context) {
         running = false
         RootShell.run(stopScript(dir), 20_000)
         flushConnections()
+        File(dir, "config.json").delete() // left by a version that kept it
     }
 
     private fun flushConnections() {

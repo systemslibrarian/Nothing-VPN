@@ -1,10 +1,9 @@
 package com.nothing.vpn.vpn
 
 import android.content.Context
+import com.nothing.vpn.data.SubscriptionCache
 import java.io.BufferedReader
-import java.io.File
 import java.io.InputStreamReader
-import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.random.Random
@@ -49,7 +48,7 @@ class ResilientFetcher(
         )
         if (winner != null) {
             if (context != null) {
-                saveCacheAtomic(context, cleanUrl, winner.first)
+                SubscriptionCache.save(context, cleanUrl, winner.first)
             }
             return@withContext Result.success(
                 FetchOutcome(
@@ -62,7 +61,7 @@ class ResilientFetcher(
         }
 
         if (context != null) {
-            val cached = readCache(context, cleanUrl)
+            val cached = SubscriptionCache.read(context, cleanUrl)
             if (!cached.isNullOrBlank()) {
                 onRouteSelected("local-cache")
                 onBatchText(cached)
@@ -305,40 +304,6 @@ class ResilientFetcher(
     private fun looksLikeHtmlBlockPage(body: String): Boolean {
         val head = body.trimStart().take(256).lowercase()
         return head.startsWith("<!doctype html") || head.startsWith("<html")
-    }
-
-    private fun cacheFileForUrl(context: Context, url: String): File {
-        val dir = File(context.applicationContext.filesDir, "nothing_cache").apply {
-            if (!exists()) mkdirs()
-        }
-        val hash = MessageDigest.getInstance("SHA-256")
-            .digest(url.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
-            .take(24)
-        return File(dir, "sub_$hash.txt")
-    }
-
-    private fun saveCacheAtomic(context: Context, url: String, content: String) {
-        if (content.isBlank()) return
-        try {
-            val target = cacheFileForUrl(context, url)
-            val temp = File(target.parentFile, "${target.name}.tmp")
-            temp.writeText(content, Charsets.UTF_8)
-            if (!temp.renameTo(target)) {
-                temp.copyTo(target, overwrite = true)
-                temp.delete()
-            }
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun readCache(context: Context, url: String): String? {
-        return try {
-            val file = cacheFileForUrl(context, url)
-            if (file.exists() && file.length() > 0L) file.readText(Charsets.UTF_8) else null
-        } catch (_: Exception) {
-            null
-        }
     }
 
     companion object {

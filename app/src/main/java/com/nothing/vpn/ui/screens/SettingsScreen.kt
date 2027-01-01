@@ -86,6 +86,7 @@ import com.nothing.vpn.BuildConfig
 import androidx.compose.runtime.withFrameNanos
 import com.nothing.vpn.data.AppSettingsState
 import com.nothing.vpn.data.ServerEntity
+import com.nothing.vpn.data.StorageReport
 import com.nothing.vpn.vpn.ExitCheck
 import com.nothing.vpn.vpn.SecurityModes
 import com.nothing.vpn.ui.components.NothingSwitch
@@ -173,8 +174,10 @@ fun SettingsScreen(
     bottomContentPadding: Dp = 0.dp,
     selectedServer: ServerEntity? = null,
     exitCheck: ExitCheck = ExitCheck.NotRun,
+    storage: StorageReport? = null,
     resolveServerConfig: (ServerEntity) -> String = { it.rawConfigJson },
     onRunExitCheck: (ServerEntity) -> Unit = {},
+    onRemoveUnreadable: () -> Unit = {},
     onUpdateSettings: ((AppSettingsState) -> AppSettingsState) -> Unit,
     onClearXrayLogs: () -> Unit = {},
     onShowMessage: (String) -> Unit = {},
@@ -295,7 +298,9 @@ fun SettingsScreen(
                     selectedServer = selectedServer,
                     serverConfigJson = remember(selectedServer) { selectedServer?.let(resolveServerConfig) },
                     exitCheck = exitCheck,
+                    storage = storage,
                     onRunExitCheck = { selectedServer?.let(onRunExitCheck) },
+                    onRemoveUnreadable = onRemoveUnreadable,
                     onBack = { open(current.parent()) },
                     onOpenPage = { open(it) },
                     onShowMessage = onShowMessage,
@@ -617,7 +622,9 @@ private fun SettingsDetail(
     selectedServer: ServerEntity?,
     serverConfigJson: String?,
     exitCheck: ExitCheck,
+    storage: StorageReport?,
     onRunExitCheck: () -> Unit,
+    onRemoveUnreadable: () -> Unit,
     onBack: () -> Unit,
     onOpenPage: (SettingsPage) -> Unit,
     onShowMessage: (String) -> Unit,
@@ -700,8 +707,10 @@ private fun SettingsDetail(
             server = selectedServer,
             serverConfigJson = serverConfigJson,
             exitCheck = exitCheck,
+            storage = storage,
             onUpdateSettings = onUpdateSettings,
             onRunExitCheck = onRunExitCheck,
+            onRemoveUnreadable = onRemoveUnreadable,
             onOpenSystemVpnSettings = onOpenSystemVpnSettings,
             onOpenSplitTunneling = { onOpenPage(SettingsPage.SPLIT_TUNNELING) },
             onOpenServerProfile = { onOpenPage(SettingsPage.SERVER_PROFILE) }

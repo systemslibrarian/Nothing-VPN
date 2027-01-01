@@ -2,8 +2,11 @@ package com.nothing.vpn.vpn
 
 import com.nothing.vpn.BuildConfig
 import com.nothing.vpn.data.AppSettingsState
+import com.nothing.vpn.data.KeyProtection
 import com.nothing.vpn.data.PrivacySwitches
 import com.nothing.vpn.data.ServerEntity
+import com.nothing.vpn.data.StorageReport
+import com.nothing.vpn.data.StorageState
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -41,7 +44,11 @@ enum class PrivacyAction(val label: String) {
     OPEN_VPN_SETTINGS("Android VPN settings"),
     OPEN_SPLIT_TUNNELING("Split tunneling"),
     OPEN_SERVER_PROFILE("Server details"),
-    RUN_EXIT_CHECK("Run check")
+    RUN_EXIT_CHECK("Run check"),
+    /** Deletes saved servers that can no longer be opened. Asks first: it cannot be undone. */
+    REMOVE_UNREADABLE("Remove unreadable"),
+    /** The same, when there is nothing to delete and only the key has to be made again. */
+    RESET_STORAGE_KEY("Make a new key")
 }
 
 data class PrivacyRow(
@@ -137,7 +144,9 @@ data class PrivacyInputs(
     val strictPrivateDns: Boolean = false,
     val nowMillis: Long = System.currentTimeMillis(),
     /** Whether this build lets the core print warnings at all: see [XrayConfigHardening.harden]. */
-    val coreLogAllowed: Boolean = BuildConfig.DEBUG
+    val coreLogAllowed: Boolean = BuildConfig.DEBUG,
+    /** How saved servers are protected on this phone; null until the keystore has been asked. */
+    val storage: StorageReport? = null
 )
 
 /** The three ways the app's privacy settings can be described. Derived, never stored. */
@@ -652,6 +661,7 @@ object PrivacyReport {
                     detail = "Nothing about your sessions is written to storage."
                 )
             },
+            savedServersRow(inputs.storage),
             if (settings.allowPlainHttpSubscriptions) {
                 PrivacyRow(
                     id = "plain_http", title = "Plain HTTP subscriptions", state = CheckState.ENABLED,
@@ -701,5 +711,79 @@ object PrivacyReport {
                     "server of its own."
             )
         )
+    }
+
+    /** "2 servers and 1 subscription", for what cannot be opened. */
+    private fun unreadableItems(storage: StorageReport): String {
+        fun count(n: Int, one: String) = "$n $one" + if (n == 1) "" else "s"
+        return listOfNotNull(
+            count(storage.unreadableServers, "saved server").takeIf { storage.unreadableServers > 0 },
+            count(storage.unreadableSubscriptions, "subscription").takeIf { storage.unreadableSubscriptions > 0 }
+        ).joinToString(" and ")
+    }
+
+    /**
+     * How the secrets of saved servers are kept. It says "encrypted" only while the keystore has
+     * actually handed over the key in this run of the app, and names what is left unencrypted.
+     */
+    private fun savedServersRow(storage: StorageReport?): PrivacyRow {
+        val title = "Saved servers"
+        storage ?: return PrivacyRow(
+            id = "storage", title = title, state = CheckState.NOT_TESTED, tone = ProfileTone.NEUTRAL,
+            evidence = Evidence.ANDROID, value = "Checking",
+            detail = "Asking Android's keystore for the key that protects saved servers."
+        )
+        val unreadable = unreadableItems(storage)
+        val one = storage.unreadable == 1
+        val are = if (one) "is" else "are"
+        val they = if (one) "it" else "they"
+        val them = if (one) "it" else "them"
+        return when (storage.state) {
+            StorageState.ENCRYPTED -> {
+                val key = when (storage.protection) {
+                    KeyProtection.STRONGBOX, KeyProtection.SECURE_HARDWARE ->
+                        "The key is held by ${storage.protection.label}, which does not let it be copied out, so a " +
+                            "copy of the app's files does not reveal them."
+                    KeyProtection.SOFTWARE, KeyProtection.UNKNOWN ->
+                        "The key is kept by ${storage.protection.label}, apart from the app's files. Android does not " +
+                            "report hardware protection for it on this phone."
+                }
+                if (storage.unreadable == 0) {
+                    PrivacyRow(
+                        id = "storage", title = title, state = CheckState.ENABLED, tone = ProfileTone.GOOD,
+                        evidence = Evidence.ANDROID, value = "Encrypted",
+                        detail = "Server passwords and keys, share links, subscription links and the running tunnel's " +
+                            "configuration are encrypted before they are written to storage. $key Server addresses and " +
+                            "names are not encrypted. None of this stops someone who holds this phone unlocked."
+                    )
+                } else {
+                    PrivacyRow(
+                        id = "storage", title = title, state = CheckState.ENABLED, tone = ProfileTone.WARNING,
+                        evidence = Evidence.ANDROID, value = "Encrypted, some unreadable",
+                        action = PrivacyAction.REMOVE_UNREADABLE,
+                        detail = "$unreadable $are encrypted with a key this phone no longer has, so $they cannot be " +
+                            "opened and $are not in your lists. Everything else is encrypted and readable as usual. " +
+                            "Remove $them to clear $them from storage, then add what you need again."
+                    )
+                }
+            }
+            StorageState.KEY_UNREADABLE -> PrivacyRow(
+                id = "storage", title = title, state = CheckState.OFF, tone = ProfileTone.BAD,
+                evidence = Evidence.ANDROID, value = "Key unavailable",
+                action = if (storage.unreadable > 0) PrivacyAction.REMOVE_UNREADABLE else PrivacyAction.RESET_STORAGE_KEY,
+                detail = "Android's keystore did not hand over the key for your saved servers" +
+                    (if (storage.unreadable > 0) ", so $unreadable cannot be opened right now and $are not in your lists" else "") +
+                    ". Nothing has been deleted. Restarting the phone often fixes this. Until it is fixed, anything " +
+                    "you add is stored unencrypted. If a restart does not help, " +
+                    (if (storage.unreadable > 0) "remove $them and add your servers again." else "make a new key.")
+            )
+            StorageState.KEYSTORE_UNAVAILABLE -> PrivacyRow(
+                id = "storage", title = title, state = CheckState.OFF, tone = ProfileTone.WARNING,
+                evidence = Evidence.ANDROID, value = "Not encrypted",
+                detail = "Android's keystore on this phone could not make a key, so server passwords and links are " +
+                    "stored unencrypted in the app's private storage, as they were in earlier versions. Other apps " +
+                    "cannot read that storage unless the phone is rooted. The app tries again each time it starts."
+            )
+        }
     }
 }

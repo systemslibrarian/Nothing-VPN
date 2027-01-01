@@ -2,6 +2,7 @@ package com.nothing.vpn.data
 
 import android.content.Context
 import com.nothing.vpn.BuildConfig
+import com.nothing.vpn.data.StorageCipher.Companion.Purpose
 import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
@@ -152,8 +153,8 @@ data class AppSettingsState(
     val customDnsList: List<String> = emptyList(),
     val autoConnectBoot: Boolean = false,
     val rootMode: Boolean = false,
-    /** Ask third-party services for the device's public IP and for server locations. */
-    val onlineLookups: Boolean = true,
+    /** Ask third-party services for the device's public IP and for server locations. Off until the user turns it on. */
+    val onlineLookups: Boolean = false,
     /** Keep connection history and data totals on the device. Off until the user turns it on. */
     val usageHistoryEnabled: Boolean = false,
     /** Allow subscriptions over unencrypted HTTP. */
@@ -230,10 +231,77 @@ class VpnPreferencesStore(context: Context) {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences("v2ray_vpn_prefs", Context.MODE_PRIVATE)
 
+    /** Asked for only when there is a secret to read or write, so most calls never reach the keystore. */
+    private val cipher: StorageCipher get() = StorageCipher.get(appContext)
+
     fun loadSettings(): AppSettingsState = readSettings().also { PrivacySwitches.apply(it) }
 
+    /** A stored secret in the clear; blank when there is none or it cannot be opened. */
+    private fun readSecret(key: String, purpose: String): String {
+        val stored = prefs.getString(key, "").orEmpty()
+        return if (stored.isEmpty()) "" else cipher.open(purpose, stored).orEmpty()
+    }
+
+    /** The subscription link kept in the settings, if any. */
+    internal fun activeSubscriptionLink(): String = readSecret("active_sub_url", Purpose.ACTIVE_SUBSCRIPTION).trim()
+
+    /** Encrypts the secrets an earlier version stored in the clear. */
+    internal fun sealLeftovers() {
+        val editor = prefs.edit()
+        var changed = false
+        for ((key, purpose) in SECRETS) {
+            val stored = prefs.getString(key, "").orEmpty()
+            val sealed = cipher.sealStored(purpose, stored)
+            if (sealed != stored) {
+                editor.putString(key, sealed)
+                changed = true
+            }
+        }
+        if (changed) editor.apply()
+    }
+
+    /** Removes the secrets that are encrypted with a key that no longer exists. */
+    internal fun dropUnreadable() {
+        if (unreadable("snap_xray_json", Purpose.TUNNEL_CONFIG)) clearActiveTunnelSnapshot()
+        if (unreadable("active_sub_url", Purpose.ACTIVE_SUBSCRIPTION)) prefs.edit().remove("active_sub_url").apply()
+    }
+
+    /**
+     * A link that cannot be opened right now reads as blank. Saving that blank would destroy the
+     * link, so while it cannot be opened the stored one is kept until the user sets another.
+     */
+    private fun subscriptionLinkToStore(link: String): String =
+        if (link.isEmpty() && unreadable("active_sub_url", Purpose.ACTIVE_SUBSCRIPTION)) {
+            prefs.getString("active_sub_url", "").orEmpty()
+        } else {
+            cipher.seal(Purpose.ACTIVE_SUBSCRIPTION, link)
+        }
+
+    private fun unreadable(key: String, purpose: String): Boolean {
+        val stored = prefs.getString(key, "").orEmpty()
+        return stored.isNotEmpty() && cipher.open(purpose, stored) == null
+    }
+
+    /**
+     * Online lookups are off until the user turns them on. The one exception is someone who used a
+     * version from before the switch existed, where lookups always ran: they keep them, and the
+     * Privacy Center shows them as on. The answer is stored, so it is worked out only once.
+     */
+    private fun lookupsForThisInstall(): Boolean {
+        val usedEarlierVersion = prefs.all.isNotEmpty() && installedByUpdate()
+        prefs.edit().putBoolean("online_lookups", usedEarlierVersion).apply()
+        return usedEarlierVersion
+    }
+
+    private fun installedByUpdate(): Boolean = try {
+        val info = appContext.packageManager.getPackageInfo(appContext.packageName, 0)
+        info.lastUpdateTime > info.firstInstallTime
+    } catch (_: Exception) {
+        false
+    }
+
     private fun readSettings(): AppSettingsState {
-        val rawSubUrl = prefs.getString("active_sub_url", "")?.trim().orEmpty()
+        val rawSubUrl = activeSubscriptionLink()
         val cleanSubUrl = if (rawSubUrl == AppSettingsState.LEGACY_DEFAULT_SUBSCRIPTION_URL) "" else rawSubUrl
         return AppSettingsState(
             updateIntervalLabel = prefs.getString("update_interval", "1 hour") ?: "1 hour",
@@ -266,7 +334,11 @@ class VpnPreferencesStore(context: Context) {
             // Root mode only exists in builds made with -ProotMode=true. Everywhere else the
             // stored value is ignored, so a standard build can never take the root code path.
             rootMode = BuildConfig.ROOT_MODE && prefs.getBoolean("root_mode", false),
-            onlineLookups = prefs.getBoolean("online_lookups", true),
+            onlineLookups = if (prefs.contains("online_lookups")) {
+                prefs.getBoolean("online_lookups", false)
+            } else {
+                lookupsForThisInstall()
+            },
             // History is opt-in. Someone who already has history from an earlier version keeps it
             // (and keeps recording) until they switch it off; nobody else starts recording.
             usageHistoryEnabled = if (prefs.contains("usage_history_enabled")) {
@@ -298,7 +370,7 @@ class VpnPreferencesStore(context: Context) {
             .putBoolean("ipv6_enabled", state.ipv6Enabled)
             .putBoolean("sub_auto_update", state.subAutoUpdate)
             .putBoolean("sub_replace_existing", state.subReplaceExisting)
-            .putString("active_sub_url", state.activeSubscriptionUrl)
+            .putString("active_sub_url", subscriptionLinkToStore(state.activeSubscriptionUrl))
             .putBoolean("per_app_proxy", state.perAppProxyEnabled)
             .putBoolean("bypass_selected_apps", state.bypassSelectedApps)
             .putStringSet("per_app_packages", state.splitExcludeApps)
@@ -331,7 +403,8 @@ class VpnPreferencesStore(context: Context) {
             .putString("snap_host", snapshot.host)
             .putInt("snap_port", snapshot.port)
             .putString("snap_protocol", snapshot.protocol)
-            .putString("snap_xray_json", snapshot.xrayJson)
+            // The full configuration of the tunnel, with the server's password or key in it.
+            .putString("snap_xray_json", cipher.seal(Purpose.TUNNEL_CONFIG, snapshot.xrayJson))
             .putBoolean("snap_tun_mode", snapshot.tunMode)
             .putBoolean("snap_ipv6", snapshot.enableIpv6)
             .putString("snap_dns_mode", snapshot.dnsMode)
@@ -348,7 +421,9 @@ class VpnPreferencesStore(context: Context) {
 
     fun loadActiveTunnelSnapshot(): ActiveTunnelSnapshot? {
         val host = prefs.getString("snap_host", "").orEmpty()
-        val xrayJson = prefs.getString("snap_xray_json", "").orEmpty()
+        // Blank when it cannot be opened: then there is nothing to reconnect with, and the user
+        // chooses a server again.
+        val xrayJson = readSecret("snap_xray_json", Purpose.TUNNEL_CONFIG)
         if (host.isBlank() || xrayJson.isBlank()) return null
         return ActiveTunnelSnapshot(
             country = prefs.getString("snap_country", "Server") ?: "Server",
@@ -423,17 +498,64 @@ class VpnPreferencesStore(context: Context) {
     fun saveFavoriteKeys(keys: Set<String>) {
         prefs.edit().putStringSet("favorite_server_keys", keys).apply()
     }
+
+    private companion object {
+        /** The settings that hold a secret, and what each is encrypted for. */
+        val SECRETS = listOf(
+            "active_sub_url" to Purpose.ACTIVE_SUBSCRIPTION,
+            "snap_xray_json" to Purpose.TUNNEL_CONFIG
+        )
+    }
 }
 
 fun ServerEntity.favoriteKey(): String = "${host.lowercase()}:$port"
 
-@Dao
+/**
+ * What the rest of the app uses to read and change saved servers and subscriptions. Everything it
+ * hands out is in the clear; [SealedVpnDao] encrypts the secrets on their way to the tables.
+ */
 interface VpnDao {
+    fun observeAllServers(): Flow<List<ServerEntity>>
+    suspend fun getAllServersOnce(): List<ServerEntity>
+    suspend fun insertServers(servers: List<ServerEntity>)
+    suspend fun insertServer(server: ServerEntity): Long
+    suspend fun updateServer(server: ServerEntity)
+    suspend fun updateServerGeo(id: Long, name: String, code: String, ip: String, display: String)
+    suspend fun updateServerPing(id: Long, ping: Int, alive: Long)
+    suspend fun updateServerRank(id: Long, top: Boolean, rank: Int)
+    suspend fun clearSelection()
+    suspend fun markSelected(serverId: Long)
+    suspend fun deleteServerById(serverId: Long)
+    suspend fun deleteFetchedServers()
+    suspend fun deleteFetchedServersForSubscription(url: String)
+    suspend fun deleteServersBySubscription(url: String)
+    suspend fun getSubscriptionByUrl(url: String): SubscriptionEntity?
+    suspend fun deleteAllServers()
+    fun observeSubscriptions(): Flow<List<SubscriptionEntity>>
+    suspend fun getSubscriptionsOnce(): List<SubscriptionEntity>
+    suspend fun insertSubscription(subscription: SubscriptionEntity): Long
+    suspend fun updateSubscription(subscription: SubscriptionEntity)
+    suspend fun deleteSubscriptionByUrl(url: String)
+}
+
+/** Which subscription a stored server belongs to, without the rest of the row. */
+data class ServerSubscriptionRef(val id: Long, val subscriptionUrl: String, val isCustom: Boolean)
+
+/**
+ * The tables as they are on disk, where passwords, keys and links are encrypted. Only
+ * [SealedVpnDao] uses this. Nothing here compares a link in SQL: an encrypted link never equals
+ * itself twice, so rows are matched by id once [SealedVpnDao] has opened them.
+ */
+@Dao
+interface StoredVpnDao {
     @Query("SELECT * FROM vpn_servers ORDER BY isSelected DESC, pingMs ASC")
     fun observeAllServers(): Flow<List<ServerEntity>>
 
     @Query("SELECT * FROM vpn_servers ORDER BY pingMs ASC")
     suspend fun getAllServersOnce(): List<ServerEntity>
+
+    @Query("SELECT id, subscriptionUrl, isCustom FROM vpn_servers WHERE subscriptionUrl != ''")
+    suspend fun getSubscriptionRefs(): List<ServerSubscriptionRef>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertServers(servers: List<ServerEntity>)
@@ -462,17 +584,11 @@ interface VpnDao {
     @Query("DELETE FROM vpn_servers WHERE id = :serverId")
     suspend fun deleteServerById(serverId: Long)
 
+    @Query("DELETE FROM vpn_servers WHERE id IN (:ids)")
+    suspend fun deleteServersByIds(ids: List<Long>)
+
     @Query("DELETE FROM vpn_servers WHERE isCustom = 0")
     suspend fun deleteFetchedServers()
-
-    @Query("DELETE FROM vpn_servers WHERE isCustom = 0 AND subscriptionUrl = :url")
-    suspend fun deleteFetchedServersForSubscription(url: String)
-
-    @Query("DELETE FROM vpn_servers WHERE subscriptionUrl = :url")
-    suspend fun deleteServersBySubscription(url: String)
-
-    @Query("SELECT * FROM vpn_subscriptions WHERE url = :url LIMIT 1")
-    suspend fun getSubscriptionByUrl(url: String): SubscriptionEntity?
 
     @Query("DELETE FROM vpn_servers")
     suspend fun deleteAllServers()
@@ -489,8 +605,8 @@ interface VpnDao {
     @Update
     suspend fun updateSubscription(subscription: SubscriptionEntity)
 
-    @Query("DELETE FROM vpn_subscriptions WHERE url = :url")
-    suspend fun deleteSubscriptionByUrl(url: String)
+    @Query("DELETE FROM vpn_subscriptions WHERE id IN (:ids)")
+    suspend fun deleteSubscriptionsByIds(ids: List<Long>)
 }
 
 @Database(
@@ -499,7 +615,16 @@ interface VpnDao {
     exportSchema = true
 )
 abstract class VpnDatabase : RoomDatabase() {
-    abstract fun vpnDao(): VpnDao
+    /** The tables as stored. Use [vpnDao]: it is the one that encrypts and decrypts. */
+    abstract fun storedDao(): StoredVpnDao
+
+    private lateinit var sealedDao: SealedVpnDao
+
+    /** Saved servers and subscriptions, in the clear for the app and encrypted on disk. */
+    fun vpnDao(): VpnDao = sealedDao
+
+    /** How saved servers are protected right now, for the Privacy Center. */
+    fun protection(): SavedDataProtection = sealedDao
 
     companion object {
         const val DATABASE_NAME = "v2ray_xray_vpn.db"
@@ -573,7 +698,11 @@ abstract class VpnDatabase : RoomDatabase() {
             }
         }
 
-        internal fun build(context: Context, name: String): VpnDatabase {
+        internal fun build(
+            context: Context,
+            name: String,
+            cipher: StorageCipher = StorageCipher.get(context)
+        ): VpnDatabase {
             // Versions below 7 only existed in pre-release development builds and have no upgrade
             // path; starting fresh is the only option for them.
             val unsupportedVersions = (1 until OLDEST_MIGRATABLE_VERSION).toList().toIntArray()
@@ -584,6 +713,7 @@ abstract class VpnDatabase : RoomDatabase() {
                 // Resetting is better than a build that can never open its database again.
                 .fallbackToDestructiveMigrationOnDowngrade(dropAllTables = true)
                 .build()
+                .also { it.sealedDao = SealedVpnDao(context.applicationContext, it, it.storedDao(), cipher) }
         }
     }
 }

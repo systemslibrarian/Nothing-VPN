@@ -10,6 +10,8 @@ import com.nothing.vpn.data.UsageStore
 import com.nothing.vpn.data.VpnPreferencesStore
 import com.nothing.vpn.ui.copySecret
 import com.nothing.vpn.vpn.PublicIpInfo
+import com.nothing.vpn.vpn.SecurityMode
+import com.nothing.vpn.vpn.SecurityModes
 import com.nothing.vpn.vpn.V2RayParserAndFetcher
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -20,6 +22,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 /** What a new install does before the user has chosen anything, and what "off" leaves behind. */
@@ -51,19 +54,60 @@ class PrivacyDefaultsTest {
     // ------------------------------------------------------------ defaults
 
     @Test
-    fun `a new install keeps no history and allows no plain http`() {
+    fun `a new install starts with every privacy setting at its most private`() {
         val settings = VpnPreferencesStore(context).loadSettings()
         assertFalse(settings.usageHistoryEnabled)
         assertFalse(settings.allowPlainHttpSubscriptions)
         assertFalse(settings.rootMode)
         assertTrue(settings.tunMode)
         assertFalse(settings.perAppProxyEnabled)
-        // The one convenience that is on by default, and is disclosed in Privacy Center.
-        assertTrue(settings.onlineLookups)
+        assertFalse(settings.onlineLookups)
+        assertEquals(SecurityMode.MAXIMUM_PRIVACY, SecurityModes.of(settings))
+        assertEquals("what is stored and what the code assumes agree", AppSettingsState(), settings)
 
         assertFalse(PrivacySwitches.usageHistory)
         assertFalse(PrivacySwitches.plainHttpSubscriptions)
+        assertFalse(PrivacySwitches.onlineLookups)
+    }
+
+    /** What Android records when a newer version is installed over an older one. */
+    private fun markAsUpdate(updated: Boolean) {
+        val info = shadowOf(context.packageManager).getInternalMutablePackageInfo(context.packageName)
+        info.firstInstallTime = 1_000L
+        info.lastUpdateTime = if (updated) 2_000L else 1_000L
+    }
+
+    @Test
+    fun `someone updating from a version that always looked things up keeps lookups on`() {
+        // What an earlier version left behind: its settings, and no answer to a question it never asked.
+        settingsPrefs().edit().putString("theme_mode", "Dark").putString("snap_host", "nl.example.org").commit()
+        markAsUpdate(true)
+        val store = VpnPreferencesStore(context)
+        assertTrue(store.loadSettings().onlineLookups)
         assertTrue(PrivacySwitches.onlineLookups)
+        assertTrue("the answer is stored, so it is only worked out once", settingsPrefs().contains("online_lookups"))
+
+        // Their own choice wins from then on.
+        store.saveSettings(store.loadSettings().copy(onlineLookups = false))
+        assertFalse(VpnPreferencesStore(context).loadSettings().onlineLookups)
+    }
+
+    @Test
+    fun `an update does not switch lookups on for someone who never used the app`() {
+        markAsUpdate(true)
+        assertFalse(VpnPreferencesStore(context).loadSettings().onlineLookups)
+        assertFalse(PrivacySwitches.onlineLookups)
+    }
+
+    @Test
+    fun `a new install stays private through later updates`() {
+        markAsUpdate(false)
+        assertFalse("first start of a new install", VpnPreferencesStore(context).loadSettings().onlineLookups)
+
+        settingsPrefs().edit().putString("snap_host", "nl.example.org").commit() // it gets used...
+        markAsUpdate(true)                                                       // ...and updated
+        assertFalse(VpnPreferencesStore(context).loadSettings().onlineLookups)
+        assertFalse(PrivacySwitches.onlineLookups)
     }
 
     @Test

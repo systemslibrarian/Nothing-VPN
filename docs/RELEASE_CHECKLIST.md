@@ -12,7 +12,9 @@ packet capture (or the router's own) is needed for the lines marked **capture**.
 - [ ] `./gradlew :app:testDebugUnitTest :app:lintDebug` passes.
 - [ ] The APK is signed with the release key: `apksigner verify --print-certs <file>.apk` shows
       the same certificate SHA-256 as the previous release.
-- [ ] Installing over the previous release works and keeps saved servers and settings.
+- [ ] Installing over the previous release works and keeps saved servers and settings. Each
+      server still connects, and Privacy Center › Saved servers says **Encrypted**.
+- [ ] A new install starts in **Maximum privacy**, with Online lookups off.
 
 ## Addresses
 
@@ -42,7 +44,9 @@ packet capture (or the router's own) is needed for the lines marked **capture**.
 
 - [ ] Wi-Fi to mobile data and back: the tunnel recovers without showing the phone's address.
 - [ ] Aeroplane mode on and off: reconnects.
-- [ ] Restart with Always-on VPN: the VPN is up before apps can connect.
+- [ ] Restart with Always-on VPN: the VPN is up before apps can connect. (It reads its saved
+      configuration with nobody present, so this also checks that the key is available after a
+      restart.)
 - [ ] Restart with auto-connect on and Always-on off: reconnects after unlock.
 
 ## Servers and imports
@@ -60,6 +64,12 @@ packet capture (or the router's own) is needed for the lines marked **capture**.
 
 ## Storage and logs
 
+- [ ] Privacy Center › Saved servers says **Encrypted** and names where Android keeps the key. On a
+      phone with a hardware keystore it says the key cannot be copied out; on one without, it says
+      Android does not report hardware protection.
+- [ ] Debug build, after adding a server and a subscription and connecting: searching the app's
+      data for the server's password and the subscription's token finds nothing, for example
+      `adb shell run-as <package> grep -rl <password> .`
 - [ ] Release build, connected, browsing: `adb logcat` shows no site names or addresses from the
       app (tags `GoLog`, `XrayVpnService`).
 - [ ] The in-app log and **Share logs** contain no passwords, IDs, keys or subscription tokens.

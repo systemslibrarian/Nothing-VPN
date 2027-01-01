@@ -110,6 +110,7 @@ fun NothingVpnApp(
     val selectedServer by vpnViewModel.selectedServer.collectAsStateWithLifecycle()
     val telemetry by vpnViewModel.telemetry.collectAsStateWithLifecycle()
     val exitCheck by vpnViewModel.exitCheck.collectAsStateWithLifecycle()
+    val storageReport by vpnViewModel.storageReport.collectAsStateWithLifecycle()
     val settings by vpnViewModel.settings.collectAsStateWithLifecycle()
     val fetchingStatus by vpnViewModel.fetchingStatusMessage.collectAsStateWithLifecycle()
     val fetchingProgress by vpnViewModel.fetchingProgress.collectAsStateWithLifecycle()
@@ -458,8 +459,10 @@ fun NothingVpnApp(
                                     bottomContentPadding = innerPadding.calculateBottomPadding(),
                                     selectedServer = selectedServer,
                                     exitCheck = exitCheck,
+                                    storage = storageReport,
                                     resolveServerConfig = vpnViewModel::resolveServerConfig,
                                     onRunExitCheck = vpnViewModel::runExitCheck,
+                                    onRemoveUnreadable = vpnViewModel::removeUnreadableSavedServers,
                                     onUpdateSettings = vpnViewModel::updateSettings,
                                     onClearXrayLogs = vpnViewModel::clearXrayLogs,
                                     onShowMessage = vpnViewModel::showMessage,

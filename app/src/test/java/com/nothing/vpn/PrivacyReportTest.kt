@@ -1,7 +1,10 @@
 package com.nothing.vpn
 
 import com.nothing.vpn.data.AppSettingsState
+import com.nothing.vpn.data.KeyProtection
 import com.nothing.vpn.data.PrivacySwitches
+import com.nothing.vpn.data.StorageReport
+import com.nothing.vpn.data.StorageState
 import com.nothing.vpn.data.ServerEntity
 import com.nothing.vpn.vpn.AndroidVpnReport
 import com.nothing.vpn.vpn.CheckState
@@ -373,22 +376,86 @@ class PrivacyReportTest {
     @Test
     fun `the user's three switches are shown with their current state`() {
         val defaults = rows(inputs())
-        assertEquals(CheckState.ENABLED, defaults.getValue("lookups").state)
-        assertEquals(ProfileTone.WARNING, defaults.getValue("lookups").tone)
+        assertEquals(CheckState.OFF, defaults.getValue("lookups").state)
+        assertEquals(ProfileTone.GOOD, defaults.getValue("lookups").tone)
         assertEquals(PrivacyToggle.ONLINE_LOOKUPS, defaults.getValue("lookups").toggle)
-        assertTrue(defaults.getValue("lookups").detail.contains("api.ip.sb, ipapi.co, ipwho.is"))
 
         assertEquals(CheckState.OFF, defaults.getValue("history").state)
         assertEquals(PrivacyToggle.USAGE_HISTORY, defaults.getValue("history").toggle)
         assertEquals(CheckState.OFF, defaults.getValue("plain_http").state)
         assertEquals(PrivacyToggle.PLAIN_HTTP_SUBSCRIPTIONS, defaults.getValue("plain_http").toggle)
 
-        val changed = rows(inputs(settings = AppSettingsState(onlineLookups = false, usageHistoryEnabled = true, allowPlainHttpSubscriptions = true)))
-        assertEquals(CheckState.OFF, changed.getValue("lookups").state)
-        assertEquals(ProfileTone.GOOD, changed.getValue("lookups").tone)
+        val changed = rows(inputs(settings = AppSettingsState(onlineLookups = true, usageHistoryEnabled = true, allowPlainHttpSubscriptions = true)))
+        assertEquals(CheckState.ENABLED, changed.getValue("lookups").state)
+        assertEquals(ProfileTone.WARNING, changed.getValue("lookups").tone)
+        assertTrue(changed.getValue("lookups").detail.contains("api.ip.sb, ipapi.co, ipwho.is"))
         assertEquals(CheckState.ENABLED, changed.getValue("history").state)
         assertEquals(CheckState.ENABLED, changed.getValue("plain_http").state)
         assertEquals(ProfileTone.WARNING, changed.getValue("plain_http").tone)
+    }
+
+    // ------------------------------------------------------------ saved servers
+
+    private fun storageRow(storage: StorageReport?) = rows(inputs().copy(storage = storage)).getValue("storage")
+
+    @Test
+    fun `saved servers are called encrypted only while the key is in hand`() {
+        val waiting = storageRow(null)
+        assertEquals(CheckState.NOT_TESTED, waiting.state)
+        assertEquals("Checking", waiting.value)
+
+        val encrypted = storageRow(StorageReport(StorageState.ENCRYPTED, KeyProtection.SECURE_HARDWARE))
+        assertEquals(CheckState.ENABLED, encrypted.state)
+        assertEquals("Encrypted", encrypted.value)
+        assertEquals(ProfileTone.GOOD, encrypted.tone)
+        assertEquals(Evidence.ANDROID, encrypted.evidence)
+        assertNull(encrypted.action)
+        assertTrue(encrypted.detail.contains("held by a protected area of this phone's processor, which does not let it be copied out"))
+        // It says what is not covered, too.
+        assertTrue(encrypted.detail.contains("Server addresses and names are not encrypted."))
+        assertTrue(encrypted.detail.contains("None of this stops someone who holds this phone unlocked."))
+
+        val software = storageRow(StorageReport(StorageState.ENCRYPTED, KeyProtection.SOFTWARE))
+        assertEquals("Encrypted", software.value)
+        assertFalse("no hardware claim without hardware", software.detail.contains("does not let it be copied out"))
+        assertTrue(software.detail.contains("Android does not report hardware protection for it on this phone."))
+
+        val chip = storageRow(StorageReport(StorageState.ENCRYPTED, KeyProtection.STRONGBOX))
+        assertTrue(chip.detail.contains("held by a separate security chip in this phone, which does not let it be copied out"))
+
+        val none = storageRow(StorageReport(StorageState.KEYSTORE_UNAVAILABLE))
+        assertEquals(CheckState.OFF, none.state)
+        assertEquals("Not encrypted", none.value)
+        assertEquals(ProfileTone.WARNING, none.tone)
+        assertNull(none.action)
+        assertTrue(none.detail.contains("stored unencrypted in the app's private storage"))
+    }
+
+    @Test
+    fun `saved servers that cannot be opened are counted, and removed only when the user says so`() {
+        val some = storageRow(
+            StorageReport(StorageState.ENCRYPTED, KeyProtection.SECURE_HARDWARE, unreadableServers = 2, unreadableSubscriptions = 1)
+        )
+        assertEquals(ProfileTone.WARNING, some.tone)
+        assertEquals(PrivacyAction.REMOVE_UNREADABLE, some.action)
+        assertTrue(some.detail.startsWith("2 saved servers and 1 subscription are encrypted with a key this phone no longer has, so they cannot"))
+
+        val single = storageRow(StorageReport(StorageState.ENCRYPTED, KeyProtection.SECURE_HARDWARE, unreadableServers = 1))
+        assertTrue(single.detail.startsWith("1 saved server is encrypted with a key this phone no longer has, so it cannot be opened and is not"))
+        assertTrue(single.detail.contains("Remove it to clear it from storage"))
+
+        val locked = storageRow(StorageReport(StorageState.KEY_UNREADABLE, unreadableServers = 3))
+        assertEquals("Key unavailable", locked.value)
+        assertEquals(CheckState.OFF, locked.state)
+        assertEquals(ProfileTone.BAD, locked.tone)
+        assertEquals(PrivacyAction.REMOVE_UNREADABLE, locked.action)
+        assertTrue(locked.detail.contains("so 3 saved servers cannot be opened right now and are not in your lists."))
+        assertTrue(locked.detail.contains("Nothing has been deleted. Restarting the phone often fixes this."))
+        assertTrue(locked.detail.contains("anything you add is stored unencrypted"))
+
+        val lockedAndEmpty = storageRow(StorageReport(StorageState.KEY_UNREADABLE))
+        assertEquals(PrivacyAction.RESET_STORAGE_KEY, lockedAndEmpty.action)
+        assertTrue(lockedAndEmpty.detail.endsWith("If a restart does not help, make a new key."))
     }
 
     @Test
@@ -416,16 +483,20 @@ class PrivacyReportTest {
     // ------------------------------------------------------------ modes
 
     @Test
-    fun `a new install is in everyday protection and one step from maximum privacy`() {
+    fun `a new install starts in maximum privacy and lookups are one step from it`() {
         val defaults = AppSettingsState()
-        assertEquals(SecurityMode.EVERYDAY, SecurityModes.of(defaults))
-        assertEquals(listOf("Online lookups are on."), SecurityModes.conveniences(defaults))
-        assertEquals(listOf("Turn off online lookups"), SecurityModes.changesForMaximum(defaults))
+        assertEquals(SecurityMode.MAXIMUM_PRIVACY, SecurityModes.of(defaults))
+        assertTrue(SecurityModes.weakenings(defaults).isEmpty())
+        assertTrue(SecurityModes.conveniences(defaults).isEmpty())
+        assertTrue(SecurityModes.changesForMaximum(defaults).isEmpty())
+        assertEquals("maximum privacy has nothing to change on a new install", defaults, SecurityModes.applyMaximum(defaults))
 
-        val max = SecurityModes.applyMaximum(defaults)
-        assertEquals(SecurityMode.MAXIMUM_PRIVACY, SecurityModes.of(max))
-        assertTrue(SecurityModes.changesForMaximum(max).isEmpty())
-        assertEquals("applying it twice changes nothing more", max, SecurityModes.applyMaximum(max))
+        // Turning online lookups on is a convenience: one step down, and one step back.
+        val withLookups = defaults.copy(onlineLookups = true)
+        assertEquals(SecurityMode.EVERYDAY, SecurityModes.of(withLookups))
+        assertEquals(listOf("Online lookups are on."), SecurityModes.conveniences(withLookups))
+        assertEquals(listOf("Turn off online lookups"), SecurityModes.changesForMaximum(withLookups))
+        assertEquals(defaults, SecurityModes.applyMaximum(withLookups))
     }
 
     @Test
@@ -494,7 +565,10 @@ class PrivacyReportTest {
         assertEquals("Maximum privacy", SecurityModes.summaryLine(max, encryptedServer))
         assertEquals("Maximum privacy", SecurityModes.summaryLine(max, null))
         assertEquals("Maximum privacy · server not encrypted", SecurityModes.summaryLine(max, plainServer))
-        assertEquals("Everyday protection · server not encrypted", SecurityModes.summaryLine(AppSettingsState(), plainServer))
+        assertEquals(
+            "Everyday protection · server not encrypted",
+            SecurityModes.summaryLine(AppSettingsState(onlineLookups = true), plainServer)
+        )
     }
 
     @Test

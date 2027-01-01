@@ -12,7 +12,9 @@ import com.nothing.vpn.data.FetchingProgressState
 import com.nothing.vpn.data.FetchingStage
 import com.nothing.vpn.data.ServerEntity
 import com.nothing.vpn.data.ServerCategory
+import com.nothing.vpn.data.StorageReport
 import com.nothing.vpn.data.categoryLabel
+import com.nothing.vpn.data.SubscriptionCache
 import com.nothing.vpn.data.SubscriptionEntity
 import com.nothing.vpn.data.SubscriptionMeta
 import com.nothing.vpn.data.withMeta
@@ -184,6 +186,28 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = null
     )
+
+    /** How saved servers are protected on this phone, for the Privacy Center. Null until known. */
+    val storageReport: StateFlow<StorageReport?> = VpnDatabase.getInstance(application).protection().report
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = null
+        )
+
+    /** The user gave up the saved servers that can no longer be opened. */
+    fun removeUnreadableSavedServers() {
+        viewModelScope.launch {
+            val removed = VpnDatabase.getInstance(getApplication<Application>()).protection().removeUnreadable()
+            showMessage(
+                when (removed) {
+                    0 -> "Done. New servers will be encrypted."
+                    1 -> "Removed 1 item that could not be opened."
+                    else -> "Removed $removed items that could not be opened."
+                }
+            )
+        }
+    }
 
     private val _exitCheck = MutableStateFlow<ExitCheck>(ExitCheck.NotRun)
 
@@ -772,6 +796,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             val count = dao.getAllServersOnce().count { !it.isCustom && it.subscriptionUrl.trim() == key }
             dao.deleteServersBySubscription(key)
             dao.deleteSubscriptionByUrl(key)
+            // The saved copy of its server list goes with it.
+            SubscriptionCache.delete(getApplication<Application>(), key)
             if (_settings.value.activeSubscriptionUrl.trim() == key) {
                 updateSettings { it.copy(activeSubscriptionUrl = "") }
             }
