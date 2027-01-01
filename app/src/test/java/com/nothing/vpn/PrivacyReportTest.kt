@@ -429,6 +429,7 @@ class PrivacyReportTest {
         assertEquals(ProfileTone.WARNING, none.tone)
         assertNull(none.action)
         assertTrue(none.detail.contains("stored unencrypted in the app's private storage"))
+        assertTrue(none.detail.contains("asks the keystore again each time it starts and each time it saves something"))
     }
 
     @Test
@@ -456,7 +457,12 @@ class PrivacyReportTest {
         assertTrue(locked.detail.contains("so 3 saved servers cannot be opened right now and are not in your lists."))
         assertTrue(locked.detail.contains("Nothing has been deleted, and nothing can be removed from here while the key may still come back."))
         assertTrue(locked.detail.contains("Restarting the phone often fixes this."))
-        assertTrue(locked.detail.contains("anything you add is stored unencrypted"))
+        assertTrue(
+            locked.detail.endsWith(
+                "Until the key is back nothing new is saved, because the app stores no password or key unencrypted while a key exists."
+            )
+        )
+        assertFalse("nothing is stored unencrypted while a key exists", locked.detail.contains("is stored unencrypted"))
         assertFalse(locked.detail.contains("remove them"))
 
         val lockedAndEmpty = storageRow(StorageReport(StorageState.KEY_UNREADABLE))
@@ -470,8 +476,13 @@ class PrivacyReportTest {
         assertEquals("Key unavailable", stillOut.value)
         assertEquals(PrivacyAction.REMOVE_UNREADABLE, stillOut.action)
         assertTrue(stillOut.detail.startsWith("Android's keystore is still not handing over the key for your saved servers, after the phone was restarted, so 3 saved servers cannot be opened"))
-        assertTrue(stillOut.detail.contains("Nothing has been deleted."))
-        assertTrue(stillOut.detail.endsWith("If you do not expect the key to come back, remove them and add your servers again."))
+        assertTrue(stillOut.detail.contains("Nothing has been deleted, and until this is fixed nothing new is saved."))
+        assertFalse(stillOut.detail.contains("is stored unencrypted"))
+        assertTrue(
+            stillOut.detail.endsWith(
+                "If you do not expect the key to come back, remove them to start again with a new key, then add your servers again."
+            )
+        )
 
         val stillOutAndEmpty = storageRow(StorageReport(StorageState.KEY_UNREADABLE, restartDidNotHelp = true))
         assertEquals(PrivacyAction.RESET_STORAGE_KEY, stillOutAndEmpty.action)
@@ -484,12 +495,52 @@ class PrivacyReportTest {
         assertEquals(PrivacyAction.REMOVE_UNREADABLE, lost.action)
         assertTrue(lost.detail.startsWith("The key for your saved servers is gone"))
         assertTrue(lost.detail.contains("So 1 saved server and 2 subscriptions can no longer be opened and are not in your lists."))
-        assertTrue(lost.detail.contains("Nothing has been deleted."))
-        assertTrue(lost.detail.endsWith("Remove them and add your servers again."))
+        assertTrue(lost.detail.contains("Nothing has been deleted, and until there is a new key nothing new is saved."))
+        assertFalse(lost.detail.contains("is stored unencrypted"))
+        assertTrue(lost.detail.endsWith("Remove them to start again with a new key, then add your servers again."))
 
         val lostAndEmpty = storageRow(StorageReport(StorageState.KEY_LOST))
         assertEquals(PrivacyAction.RESET_STORAGE_KEY, lostAndEmpty.action)
-        assertTrue(lostAndEmpty.detail.endsWith("Make a new key to encrypt what you add."))
+        assertTrue(lostAndEmpty.detail.endsWith("Make a new key to add servers again."))
+        assertFalse(lostAndEmpty.detail.contains("is stored unencrypted"))
+    }
+
+    @Test
+    fun `the server list says why servers are missing from it, and says nothing when none are`() {
+        assertNull(PrivacyReport.serverListNotice(null))
+        assertNull(PrivacyReport.serverListNotice(StorageReport(StorageState.ENCRYPTED, KeyProtection.SECURE_HARDWARE)))
+        assertNull(PrivacyReport.serverListNotice(StorageReport(StorageState.KEYSTORE_UNAVAILABLE)))
+
+        val outOfReach = PrivacyReport.serverListNotice(StorageReport(StorageState.KEY_UNREADABLE, unreadableServers = 3, unreadableSubscriptions = 1))!!
+        assertTrue(outOfReach.startsWith("3 saved servers and 1 subscription cannot be opened right now: Android's keystore is not handing over their key."))
+        assertTrue(outOfReach.contains("Nothing has been deleted."))
+        assertTrue(outOfReach.contains("Nothing new can be saved until the key is back."))
+        assertTrue(outOfReach.endsWith("See Settings, Privacy Center."))
+        assertFalse("a key that may come back is not called gone", outOfReach.contains("gone"))
+
+        // With nothing saved yet the list is empty for another reason, and adding is still not possible.
+        val outOfReachAndEmpty = PrivacyReport.serverListNotice(StorageReport(StorageState.KEY_UNREADABLE))!!
+        assertTrue(outOfReachAndEmpty.startsWith("Saved servers cannot be opened right now: Android's keystore is not handing over their key."))
+        assertTrue(outOfReachAndEmpty.contains("Nothing new can be saved until the key is back."))
+
+        val gone = PrivacyReport.serverListNotice(StorageReport(StorageState.KEY_LOST, unreadableServers = 1))!!
+        assertEquals(
+            "1 saved server can no longer be opened: the key is gone. Nothing new can be saved until a new key is made in Settings, Privacy Center.",
+            gone
+        )
+        assertEquals(
+            "The key for saved servers is gone. Nothing new can be saved until a new key is made in Settings, Privacy Center.",
+            PrivacyReport.serverListNotice(StorageReport(StorageState.KEY_LOST))
+        )
+
+        // The key is fine and some rows are damaged: they are missing, and adding works.
+        val damaged = PrivacyReport.serverListNotice(StorageReport(StorageState.ENCRYPTED, KeyProtection.SECURE_HARDWARE, unreadableServers = 2))!!
+        assertEquals("2 saved servers cannot be opened and are not listed. See Settings, Privacy Center.", damaged)
+        assertFalse(damaged.contains("Nothing new can be saved"))
+        assertEquals(
+            "1 saved server cannot be opened and is not listed. See Settings, Privacy Center.",
+            PrivacyReport.serverListNotice(StorageReport(StorageState.ENCRYPTED, KeyProtection.SECURE_HARDWARE, unreadableServers = 1))
+        )
     }
 
     @Test

@@ -57,7 +57,7 @@ Requires Android 7.0 or newer.
 - **No account, no backend, no analytics, no ads.** The app talks to your servers and to a short, documented list of services.
 - **Private from the first start.** A new install looks nothing up about you or your servers until you turn lookups on, keeps no history, and starts in the *Maximum privacy* mode.
 - **One switch back to maximum privacy.** Settings › Privacy Center › *Switch to maximum privacy* turns off every optional lookup and anything that weakens the tunnel, and lists what it will change first.
-- **Saved secrets are encrypted.** Server passwords, keys, share links and subscription links are encrypted before they are stored, with a key that stays in the Android Keystore. Server addresses and names are not encrypted, and none of this stops someone who holds the phone unlocked. Privacy Center shows the state.
+- **Saved secrets are encrypted.** Server passwords, keys, share links and subscription links are encrypted before they are stored, with a key that stays in the Android Keystore. If that key cannot be used for a while, the app saves nothing new in the meantime and stores nothing unencrypted in its place. Server addresses and names are not encrypted, and none of this stops someone who holds the phone unlocked. Privacy Center shows the state.
 - **Honest status.** The app is kept out of its own tunnel, so it cannot run a leak test from the inside, and it does not pretend to. A line says *Passed* only when a test produced that result.
 - **Certificates are always checked.** A server link that asks to skip the check is imported with the check left on.
 - **No silent downgrade.** The app never picks an unencrypted server for you while you have an encrypted one.

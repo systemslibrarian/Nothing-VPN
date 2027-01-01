@@ -292,12 +292,14 @@ class VpnPreferencesStore(context: Context) {
      * A link that cannot be opened right now reads as blank. Saving that blank would destroy the
      * link, so while it cannot be opened the stored one is kept until the user sets another.
      */
-    private fun subscriptionLinkToStore(link: String): String =
-        if (link.isEmpty() && unreadable("active_sub_url", Purpose.ACTIVE_SUBSCRIPTION)) {
-            prefs.getString("active_sub_url", "").orEmpty()
-        } else {
-            cipher.seal(Purpose.ACTIVE_SUBSCRIPTION, link)
-        }
+    private fun subscriptionLinkToStore(link: String): String {
+        val kept = prefs.getString("active_sub_url", "").orEmpty()
+        if (link.isEmpty() && unreadable("active_sub_url", Purpose.ACTIVE_SUBSCRIPTION)) return kept
+        // A link that cannot be encrypted now, although a key exists, is not stored: what is there
+        // stays. The settings are saved again with every change, so it is stored with the next
+        // one after the key is back.
+        return cipher.seal(Purpose.ACTIVE_SUBSCRIPTION, link) ?: kept
+    }
 
     private fun unreadable(key: String, purpose: String): Boolean {
         val stored = prefs.getString(key, "").orEmpty()
@@ -419,14 +421,25 @@ class VpnPreferencesStore(context: Context) {
         PrivacySwitches.apply(state)
     }
 
-    fun saveActiveTunnelSnapshot(snapshot: ActiveTunnelSnapshot) {
+    /**
+     * Saves [snapshot] as the connection to come back to.
+     *
+     * @return false when nothing was saved, because its configuration cannot be encrypted now
+     *   although a key exists. What was saved before stays, whole, and is what a start by itself
+     *   goes back to.
+     */
+    fun saveActiveTunnelSnapshot(snapshot: ActiveTunnelSnapshot): Boolean {
+        // The keystore is asked afresh when the key is not in hand, so that the answer does not
+        // rest on what it said a minute ago. This runs on the VPN service's own thread.
+        if (!cipher.canStore(askAgain = true)) return false
+        // The full configuration of the tunnel, with the server's password or key in it.
+        val config = cipher.seal(Purpose.TUNNEL_CONFIG, snapshot.xrayJson) ?: return false
         prefs.edit()
             .putString("snap_country", snapshot.country)
             .putString("snap_host", snapshot.host)
             .putInt("snap_port", snapshot.port)
             .putString("snap_protocol", snapshot.protocol)
-            // The full configuration of the tunnel, with the server's password or key in it.
-            .putString("snap_xray_json", cipher.seal(Purpose.TUNNEL_CONFIG, snapshot.xrayJson))
+            .putString("snap_xray_json", config)
             .putBoolean("snap_tun_mode", snapshot.tunMode)
             .putBoolean("snap_ipv6", snapshot.enableIpv6)
             .putString("snap_dns_mode", snapshot.dnsMode)
@@ -439,6 +452,7 @@ class VpnPreferencesStore(context: Context) {
             .putString("snap_split_exclude_ips", snapshot.splitExcludeIps.joinToString("\n"))
             .putString("snap_split_include_ips", snapshot.splitIncludeIps.joinToString("\n"))
             .apply()
+        return true
     }
 
     /**
@@ -551,31 +565,72 @@ class VpnPreferencesStore(context: Context) {
 fun ServerEntity.favoriteKey(): String = "${host.lowercase()}:$port"
 
 /**
+ * Which servers a new list takes the place of. Only servers the app can see are ever among them:
+ * one that cannot be opened is in no list, and stays.
+ */
+sealed interface Replaced {
+    /** None: the new servers are added to what is there. */
+    data object None : Replaced
+
+    /** The servers that came from subscriptions. */
+    data object Fetched : Replaced
+
+    /** The servers that came from the subscription with this link. */
+    data class FetchedOf(val subscriptionUrl: String) : Replaced
+
+    /** Every server. */
+    data object All : Replaced
+}
+
+/**
  * What the rest of the app uses to read and change saved servers and subscriptions. Everything it
  * hands out is in the clear; [SealedVpnDao] encrypts the secrets on their way to the tables.
+ *
+ * The calls that store a server or a subscription store nothing while its secrets cannot be
+ * encrypted although a key exists, and say so in what they return: false, or [NOT_STORED] in
+ * place of the new row's id. [SavedDataProtection.whatStopsSaving] tells beforehand.
  */
 interface VpnDao {
     fun observeAllServers(): Flow<List<ServerEntity>>
     suspend fun getAllServersOnce(): List<ServerEntity>
-    suspend fun insertServers(servers: List<ServerEntity>)
+
+    /** Stores all of [servers], or none of them. */
+    suspend fun insertServers(servers: List<ServerEntity>): Boolean
     suspend fun insertServer(server: ServerEntity): Long
-    suspend fun updateServer(server: ServerEntity)
+
+    /**
+     * Stores [servers] in place of the servers that [replaced] names, in one step: the old ones go
+     * only if the new ones are stored. Whichever server was selected before no longer is, so the
+     * caller marks the one to select among the new ones.
+     *
+     * This is how a list is refreshed. There is deliberately no call that only deletes the
+     * fetched servers, so that no refresh can delete a list and then fail to store its successor.
+     *
+     * @return false when the new servers could not be stored. Then nothing was deleted or changed.
+     */
+    suspend fun replaceServers(servers: List<ServerEntity>, replaced: Replaced): Boolean
+    suspend fun updateServer(server: ServerEntity): Boolean
     suspend fun updateServerGeo(id: Long, name: String, code: String, ip: String, display: String)
     suspend fun updateServerPing(id: Long, ping: Int, alive: Long)
     suspend fun updateServerRank(id: Long, top: Boolean, rank: Int)
     suspend fun clearSelection()
     suspend fun markSelected(serverId: Long)
     suspend fun deleteServerById(serverId: Long)
-    suspend fun deleteFetchedServers()
-    suspend fun deleteFetchedServersForSubscription(url: String)
     suspend fun deleteServersBySubscription(url: String)
     suspend fun getSubscriptionByUrl(url: String): SubscriptionEntity?
+
+    /** Deletes every server the app can see. One that cannot be opened stays. */
     suspend fun deleteAllServers()
     fun observeSubscriptions(): Flow<List<SubscriptionEntity>>
     suspend fun getSubscriptionsOnce(): List<SubscriptionEntity>
     suspend fun insertSubscription(subscription: SubscriptionEntity): Long
-    suspend fun updateSubscription(subscription: SubscriptionEntity)
+    suspend fun updateSubscription(subscription: SubscriptionEntity): Boolean
     suspend fun deleteSubscriptionByUrl(url: String)
+
+    companion object {
+        /** What an insert answers in place of an id when it stored nothing. */
+        const val NOT_STORED = -1L
+    }
 }
 
 /** Which subscription a stored server belongs to, without the rest of the row. */
@@ -624,14 +679,10 @@ interface StoredVpnDao {
     @Query("DELETE FROM vpn_servers WHERE id = :serverId")
     suspend fun deleteServerById(serverId: Long)
 
+    // There is no statement here that deletes every row, on purpose: a row that cannot be opened
+    // right now is deleted only when the user gives it up, so rows are deleted by their ids.
     @Query("DELETE FROM vpn_servers WHERE id IN (:ids)")
     suspend fun deleteServersByIds(ids: List<Long>)
-
-    @Query("DELETE FROM vpn_servers WHERE isCustom = 0")
-    suspend fun deleteFetchedServers()
-
-    @Query("DELETE FROM vpn_servers")
-    suspend fun deleteAllServers()
 
     @Query("SELECT * FROM vpn_subscriptions ORDER BY lastFetchedAt DESC")
     fun observeSubscriptions(): Flow<List<SubscriptionEntity>>
@@ -736,6 +787,11 @@ abstract class VpnDatabase : RoomDatabase() {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: build(context.applicationContext, DATABASE_NAME).also { INSTANCE = it }
             }
+        }
+
+        /** Tests only: use [database] everywhere, or go back to the real one with null. */
+        internal fun replaceForTest(database: VpnDatabase?) {
+            synchronized(this) { INSTANCE = database }
         }
 
         internal fun build(

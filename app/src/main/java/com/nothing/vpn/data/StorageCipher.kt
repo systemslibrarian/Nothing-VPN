@@ -31,22 +31,26 @@ enum class StorageState {
     /** Secrets are written encrypted and the key to read them is available. */
     ENCRYPTED,
 
-    /** This phone's keystore could not make a key, so secrets are stored as they always were. */
+    /**
+     * There is no key, and this phone's keystore could not make one, so secrets are stored as
+     * they always were. The keystore is asked again before each of them is.
+     */
     KEYSTORE_UNAVAILABLE,
 
     /**
      * Secrets were encrypted earlier, and the key they were encrypted with is out of reach right
      * now: the keystore did not hand it over, or the file it is kept in could not be read. That
      * can pass by itself or with a restart of the phone, so the secrets stay where they are, and
-     * they can be removed only once a restart has not helped. New secrets are stored unencrypted
-     * until the key is back.
+     * they can be removed only once a restart has not helped. Nothing new is stored until the
+     * key is back: with a key in existence, no secret is written without it.
      */
     KEY_UNREADABLE,
 
     /**
      * Secrets were encrypted earlier, and the key they were encrypted with is gone: the keystore
      * no longer holds it, or what the app stored of it is damaged. Waiting does not bring it
-     * back. The secrets stay where they are until the user removes them.
+     * back. The secrets stay where they are until the user removes them, and nothing new is
+     * stored until the user has had a new key made.
      */
     KEY_LOST
 }
@@ -188,11 +192,14 @@ internal class AndroidKeystoreWrapper(private val alias: String = ALIAS) : KeyWr
  * What it does not do: hide anything from someone who controls this phone while it is unlocked
  * (they can ask the keystore, as the app does), and it is not applied to server addresses or names.
  *
- * It never throws and never deletes. When the keystore cannot be used, values are stored the way
- * they were before this class existed and [state] says so. When a stored value cannot be opened,
- * [open] returns null and the value stays where it is, in case the keystore recovers. The one
- * exception is [reset], which gives up a key, and only one that is beyond recovery
- * ([unreadableIsFinal]).
+ * It never throws and never deletes. When a stored value cannot be opened, [open] returns null
+ * and the value stays where it is, in case the keystore recovers. The one exception is [reset],
+ * which gives up a key, and only one that is beyond recovery ([unreadableIsFinal]).
+ *
+ * It stores nothing unencrypted while a key exists. When the key is out of reach or gone, [seal]
+ * answers null and the caller stores nothing ([canStore] says so beforehand). Only on a phone
+ * whose keystore cannot make a key at all are values stored the way they were before this class
+ * existed, and [state] says so.
  */
 class StorageCipher internal constructor(
     private val keyFile: File,
@@ -210,6 +217,9 @@ class StorageCipher internal constructor(
     private var loaded = false
     private var lostForGood = false
     private var retryAt = 0L
+
+    /** When the keystore was last asked, on the same clock. */
+    private var askedAt = 0L
     private var protection: KeyProtection? = null
 
     /**
@@ -264,6 +274,35 @@ class StorageCipher internal constructor(
     }
 
     /**
+     * Whether a secret can be stored now: encrypted, or, on a phone whose keystore cannot make a
+     * key at all, the way it always was ([storesUnencrypted]).
+     *
+     * It cannot while a key exists that is out of reach or gone. Storing it unencrypted then
+     * would undo, for that secret, what the key is there for, and the wait is usually short: the
+     * keystore answers again, or the user has a new key made.
+     *
+     * @param askAgain ask the keystore now if the key is not in hand, unless it was asked a
+     *   moment ago: for the moment before something is stored or turned away, so that neither
+     *   rests on an answer from a minute ago
+     */
+    fun canStore(askAgain: Boolean = false): Boolean {
+        if (key != null) return true
+        if (askAgain) {
+            synchronized(lock) {
+                if (key == null && !lostForGood && loaded && clock() - askedAt >= ASK_AGAIN_GAP_MILLIS) retryAt = 0L
+            }
+        }
+        val state = state()
+        return state == StorageState.ENCRYPTED || state == StorageState.KEYSTORE_UNAVAILABLE
+    }
+
+    /**
+     * True on a phone where there is no key and the keystore could not make one. Only there are
+     * secrets stored unencrypted, as they were before this class existed.
+     */
+    fun storesUnencrypted(): Boolean = state() == StorageState.KEYSTORE_UNAVAILABLE
+
+    /**
      * Whether what cannot be opened is beyond recovery. Only then may it be deleted, or its key
      * given up.
      *
@@ -313,6 +352,7 @@ class StorageCipher internal constructor(
 
     private fun load() {
         loaded = true
+        askedAt = clock()
         val wrapped = try {
             readKeyFile()
         } catch (_: IOException) {
@@ -426,16 +466,25 @@ class StorageCipher internal constructor(
     fun isSealed(stored: String): Boolean = stored.startsWith(SEALED_PREFIX)
 
     /**
-     * The form of [plaintext] to store. Encrypted when the key is available; otherwise the text
-     * itself, marked only if it could be mistaken for an encrypted value.
+     * The form of [plaintext] to store, or null when it must not be stored now.
+     *
+     * Encrypted when the key is in hand. Null when a key exists and cannot be used, whether it is
+     * out of reach or gone: the caller then stores nothing, and what is already stored stays as it
+     * is. Only where there is no key and the keystore cannot make one ([storesUnencrypted]) is it
+     * the text itself, marked only if it could be mistaken for an encrypted value.
      */
-    fun seal(purpose: String, plaintext: String): String {
+    fun seal(purpose: String, plaintext: String): String? {
         if (plaintext.isEmpty()) return ""
-        val k = currentKey() ?: return clearForm(plaintext)
+        val k = currentKey() ?: run {
+            if (storesUnencrypted()) return clearForm(plaintext)
+            // Not a phone without a key. Null, unless the key arrived in this very moment.
+            key ?: return null
+        }
         return try {
             SEALED_PREFIX + Base64.encodeToString(encrypt(k, purpose, plaintext.toByteArray(Charsets.UTF_8)), BASE64_FLAGS)
         } catch (_: Exception) {
-            clearForm(plaintext)
+            // With the key in hand there is no reason to store this any other way.
+            null
         }
     }
 
@@ -463,7 +512,7 @@ class StorageCipher internal constructor(
     fun sealStored(purpose: String, stored: String): String {
         if (stored.isEmpty() || isSealed(stored)) return stored
         val plaintext = open(purpose, stored) ?: return stored
-        return seal(purpose, plaintext)
+        return seal(purpose, plaintext) ?: stored
     }
 
     private fun clearForm(plaintext: String): String =
@@ -498,7 +547,10 @@ class StorageCipher internal constructor(
         false
     }
 
-    /** The encrypted form of [plaintext] for a file, or null when it cannot be encrypted right now. */
+    /**
+     * The encrypted form of [plaintext] for a file, or null when it cannot be encrypted right
+     * now. Whether it may then be stored as it is depends on [storesUnencrypted].
+     */
     fun sealBytes(purpose: String, plaintext: ByteArray): ByteArray? {
         val k = currentKey() ?: return null
         return try {
@@ -592,6 +644,9 @@ class StorageCipher internal constructor(
         private const val UNWRAP_ATTEMPTS = 3
         private const val RETRY_PAUSE_MILLIS = 150L
         private const val RETRY_AFTER_MILLIS = 60_000L
+
+        /** How soon after an answer the keystore is asked again because something is to be stored. */
+        internal const val ASK_AGAIN_GAP_MILLIS = 2_000L
 
         /** The name of the key file, followed by this: where the first failure to reach the key is noted. */
         internal const val OUT_OF_REACH_SUFFIX = ".out-of-reach"

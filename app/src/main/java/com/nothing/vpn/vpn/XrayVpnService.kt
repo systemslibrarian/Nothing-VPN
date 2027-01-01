@@ -629,7 +629,7 @@ class XrayVpnService : VpnService() {
             }
             appendLog("Tunnel verified live HTTP 204 probe (${verifiedDelay} ms)")
 
-            VpnPreferencesStore(applicationContext).saveActiveTunnelSnapshot(
+            val savedForRestart = VpnPreferencesStore(applicationContext).saveActiveTunnelSnapshot(
                 ActiveTunnelSnapshot(
                     country = country,
                     host = host,
@@ -649,6 +649,7 @@ class XrayVpnService : VpnService() {
                     splitIncludeIps = splitIncludeIps
                 )
             )
+            if (!savedForRestart) appendLog(MSG_NOT_SAVED_FOR_RESTART)
 
             activeHost = host
             activePort = port
@@ -712,7 +713,9 @@ class XrayVpnService : VpnService() {
             setConnectStage(3)
             appendLog("Root mode: TUN ${RootXrayCore.IFACE} is up")
 
-            VpnPreferencesStore(applicationContext).saveActiveTunnelSnapshot(snapshot)
+            if (!VpnPreferencesStore(applicationContext).saveActiveTunnelSnapshot(snapshot)) {
+                appendLog(MSG_NOT_SAVED_FOR_RESTART)
+            }
             activeHost = snapshot.host
             activePort = snapshot.port
             activeIncludeDirectStats = false
@@ -1516,6 +1519,10 @@ class XrayVpnService : VpnService() {
         const val EXTRA_UNATTENDED = "extra_unattended"
         private const val MSG_SAVED_UNREADABLE =
             "The saved connection could not be opened. Open the app and connect again."
+        private const val MSG_NOT_SAVED_FOR_RESTART =
+            "This connection was not saved for a restart: the key for saved servers cannot be used right now, " +
+                "and nothing is stored unencrypted in its place. A start by itself goes back to the connection " +
+                "saved before, if there is one."
         private const val USAGE_FLUSH_MILLIS = 10_000L
         private const val CHANNEL_ID = "v2ray_vpn_tunnel_channel"
         private const val NOTIFICATION_ID = 2048

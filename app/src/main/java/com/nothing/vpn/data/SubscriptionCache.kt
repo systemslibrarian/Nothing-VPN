@@ -29,8 +29,14 @@ object SubscriptionCache {
         if (content.isBlank()) return
         try {
             val plain = content.toByteArray(Charsets.UTF_8)
-            // Without a usable keystore the copy is stored as earlier versions stored it.
-            val bytes = StorageCipher.get(context).sealBytes(Purpose.SUBSCRIPTION_CACHE, plain) ?: plain
+            val cipher = StorageCipher.get(context)
+            // The keystore is asked afresh when the key is not in hand. While a key exists and
+            // cannot be used, no copy is kept: the list holds every server's password, and the
+            // next refresh downloads it again. Only on a phone whose keystore cannot make a key
+            // is the copy stored as earlier versions stored it.
+            if (!cipher.canStore(askAgain = true)) return
+            val bytes = cipher.sealBytes(Purpose.SUBSCRIPTION_CACHE, plain)
+                ?: if (cipher.storesUnencrypted()) plain else return
             write(fileFor(context, url), bytes)
         } catch (_: Exception) {
         }

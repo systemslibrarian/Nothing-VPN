@@ -138,6 +138,8 @@ fun CountryServerListScreen(
     onDeleteInvalid: () -> Unit = {},
     onExportAllServers: () -> Unit = {},
     onDeleteAllServers: () -> Unit = {},
+    /** Said above the list when saved servers are missing from it because they cannot be opened. */
+    hiddenServersNotice: String? = null,
     onBack: () -> Unit
 ) {
     BackHandler { onBack() }
@@ -477,6 +479,22 @@ fun CountryServerListScreen(
                     .testTag("server_lazy_column"),
                 contentPadding = PaddingValues(bottom = NothingSpace.Xxl + bottomContentPadding + with(LocalDensity.current) { subBarHeightPx.toDp() })
             ) {
+                if (hiddenServersNotice != null) {
+                    item(key = "hidden_servers_notice") {
+                        Text(
+                            text = hiddenServersNotice,
+                            style = NothingText.Small,
+                            color = NothingInk,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = NothingSpace.Md)
+                                .nothingDashedBorder(NothingError)
+                                .clickable(onClick = onOpenSettings)
+                                .padding(NothingSpace.Lg)
+                                .testTag("hidden_servers_notice")
+                        )
+                    }
+                }
                 if (displayedServers.isEmpty()) {
                     item(key = "empty_state") {
                         Column(

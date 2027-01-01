@@ -39,6 +39,10 @@ Notable changes, newest first. Versions follow the release tags.
   counted in Privacy Center. While the key may still come back (**Key unavailable**), Privacy
   Center offers only *Try again*, and nothing can be removed. It offers to remove them when the key
   is gone for good (**Key lost**), or when a restart of the phone has not brought the key back.
+  While a key exists and cannot be used, nothing new is saved and nothing is stored unencrypted in
+  its place: adding a server or a subscription is turned away with the reason, a refresh does not
+  run, and the server list says why it is empty. Only a phone whose keystore cannot make a key at
+  all stores servers unencrypted, and Privacy Center says so.
 - **Third-party notices** page in the app, available offline.
 - Certificate pinning from share links (`pcs`, `vcn`), and `wg://` and `socks5h://` links.
 - `PRIVACY.md`, `SECURITY.md`, `CONTRIBUTING.md`, `THIRD_PARTY_NOTICES.md` and a per-release
@@ -77,6 +81,10 @@ Notable changes, newest first. Versions follow the release tags.
 - App data is excluded from Android cloud backup and from device-to-device transfer. Use the
   app's export to move servers to a new phone.
 - The saved copy of a subscription's server list is removed when the subscription is removed.
+- **A refresh replaces a server list in one step.** The old servers are removed only once the new
+  ones are stored. Servers that cannot be opened are never removed by a refresh or by *Delete all
+  servers*: only *Remove unreadable* in Privacy Center removes them.
+- A message that takes longer to read stays on screen longer.
 - The Settings pages open at the top and return to where you were.
 
 ### Security

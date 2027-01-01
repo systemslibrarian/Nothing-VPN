@@ -80,6 +80,7 @@ import com.nothing.vpn.ui.theme.NothingInkSecondary
 import com.nothing.vpn.ui.theme.NothingVpnTheme
 import com.nothing.vpn.ui.theme.NothingMotion
 import com.nothing.vpn.ui.theme.detectOledDisplay
+import com.nothing.vpn.vpn.PrivacyReport
 import com.nothing.vpn.vpn.XrayVpnService
 
 class MainActivity : ComponentActivity() {
@@ -162,7 +163,7 @@ fun NothingVpnApp(
             val shown = launch {
                 snackbarHostState.showSnackbar(msg, duration = androidx.compose.material3.SnackbarDuration.Indefinite)
             }
-            delay(2400)
+            delay(com.nothing.vpn.ui.bannerMillis(msg))
             snackbarHostState.currentSnackbarData?.dismiss()
             shown.join()
         }
@@ -424,6 +425,7 @@ fun NothingVpnApp(
                                     onDeleteInvalid = vpnViewModel::deleteInvalidServers,
                                     onExportAllServers = exportServersToClipboard,
                                     onDeleteAllServers = vpnViewModel::clearServerCacheAndReset,
+                                    hiddenServersNotice = PrivacyReport.serverListNotice(storageReport),
                                     onBack = {
                                         if (!vpnViewModel.navigateBack()) {
                                             vpnViewModel.navigateTo(VpnScreen.CONNECTED_HOME)

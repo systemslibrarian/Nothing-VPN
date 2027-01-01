@@ -78,10 +78,18 @@ also encrypted by the app. The rest has the encryption Android gives the whole p
   the keystore no longer holds it, or the part of the key that is kept with the app is damaged. It
   is when the app has a working key and these items were encrypted with a different one. And it is
   when the keystore still does not hand the key over after the phone has been restarted and has
-  been running for five minutes. You then add those servers again. While a key is missing, anything
-  new you add is stored unencrypted, and is encrypted as soon as a key is available. On a phone
-  whose keystore cannot make a key at all, everything is stored as earlier versions stored it, and
-  Privacy Center says **Not encrypted**.
+  been running for five minutes. You then add those servers again.
+- **Nothing is stored unencrypted while a key exists.** While the key is unavailable or lost, the
+  app saves nothing new. A server or a subscription you try to add is turned away with the reason,
+  a refresh does not run, and the server list says why it is empty. Nothing that is already saved
+  is replaced or removed to make room. Saving works again as soon as the keystore hands the key
+  over, or, after **Key lost**, once you have had a new key made in Privacy Center. *Delete all
+  servers* and a refresh only ever remove servers that are in your list, never the hidden ones.
+- **A phone whose keystore cannot make a key at all** is the one exception. There everything is
+  stored as earlier versions stored it, and Privacy Center says **Not encrypted**. The app asks
+  the keystore again each time it starts and before it saves, and encrypts everything once a key
+  can be made. The same applies if you give up a key that a restart did not bring back and the
+  keystore then cannot make a new one. The app says so when that happens.
 - **Root mode** (only in builds made with `-ProotMode=true`). Xray runs as a separate program and
   reads its configuration from a file. The app deletes the file once Xray has started.
 

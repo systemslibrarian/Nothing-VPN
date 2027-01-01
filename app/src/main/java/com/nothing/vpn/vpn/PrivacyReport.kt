@@ -725,6 +725,32 @@ object PrivacyReport {
     }
 
     /**
+     * What the server list says above itself when it is not the whole truth: saved servers that
+     * cannot be opened are in no list, and while their key cannot be used nothing can be added
+     * either. Null when there is nothing to say, which is nearly always.
+     */
+    fun serverListNotice(storage: StorageReport?): String? {
+        storage ?: return null
+        val unreadable = unreadableItems(storage)
+        val one = storage.unreadable == 1
+        return when (storage.state) {
+            StorageState.KEY_UNREADABLE ->
+                (if (storage.unreadable > 0) "$unreadable cannot be opened right now" else "Saved servers cannot be opened right now") +
+                    ": Android's keystore is not handing over their key. Nothing has been deleted. Nothing new can be " +
+                    "saved until the key is back. See Settings, Privacy Center."
+            StorageState.KEY_LOST ->
+                (if (storage.unreadable > 0) "$unreadable can no longer be opened: the key is gone" else "The key for saved servers is gone") +
+                    ". Nothing new can be saved until a new key is made in Settings, Privacy Center."
+            StorageState.ENCRYPTED, StorageState.KEYSTORE_UNAVAILABLE ->
+                if (storage.unreadable > 0) {
+                    "$unreadable cannot be opened and ${if (one) "is" else "are"} not listed. See Settings, Privacy Center."
+                } else {
+                    null
+                }
+        }
+    }
+
+    /**
      * How the secrets of saved servers are kept. It says "encrypted" only while the keystore has
      * actually handed over the key in this run of the app, and names what is left unencrypted.
      */
@@ -779,8 +805,8 @@ object PrivacyReport {
                     detail = "Android's keystore did not hand over the key for your saved servers" +
                         (if (storage.unreadable > 0) ", so $unreadable cannot be opened right now and $are not in your lists" else "") +
                         ". Nothing has been deleted, and nothing can be removed from here while the key may still come " +
-                        "back. Restarting the phone often fixes this. Until it is fixed, anything you add is stored " +
-                        "unencrypted."
+                        "back. Restarting the phone often fixes this. Until the key is back nothing new is saved, " +
+                        "because the app stores no password or key unencrypted while a key exists."
                 )
             } else {
                 PrivacyRow(
@@ -790,9 +816,9 @@ object PrivacyReport {
                     detail = "Android's keystore is still not handing over the key for your saved servers, after the " +
                         "phone was restarted" +
                         (if (storage.unreadable > 0) ", so $unreadable cannot be opened and $are not in your lists" else "") +
-                        ". Nothing has been deleted. Until this is fixed, anything you add is stored unencrypted. " +
+                        ". Nothing has been deleted, and until this is fixed nothing new is saved. " +
                         "If you do not expect the key to come back, " +
-                        (if (storage.unreadable > 0) "remove $them and add your servers again." else "make a new key.")
+                        (if (storage.unreadable > 0) "remove $them to start again with a new key, then add your servers again." else "make a new key.")
                 )
             }
             StorageState.KEY_LOST -> PrivacyRow(
@@ -802,15 +828,16 @@ object PrivacyReport {
                 detail = "The key for your saved servers is gone: Android's keystore no longer has it, or the part of " +
                     "it that is kept with the app is damaged" +
                     (if (storage.unreadable > 0) ". So $unreadable can no longer be opened and $are not in your lists" else "") +
-                    ". Nothing has been deleted. Until there is a new key, anything you add is stored unencrypted. " +
-                    (if (storage.unreadable > 0) "Remove $them and add your servers again." else "Make a new key to encrypt what you add.")
+                    ". Nothing has been deleted, and until there is a new key nothing new is saved. " +
+                    (if (storage.unreadable > 0) "Remove $them to start again with a new key, then add your servers again." else "Make a new key to add servers again.")
             )
             StorageState.KEYSTORE_UNAVAILABLE -> PrivacyRow(
                 id = "storage", title = title, state = CheckState.OFF, tone = ProfileTone.WARNING,
                 evidence = Evidence.ANDROID, value = "Not encrypted",
                 detail = "Android's keystore on this phone could not make a key, so server passwords and links are " +
                     "stored unencrypted in the app's private storage, as they were in earlier versions. Other apps " +
-                    "cannot read that storage unless the phone is rooted. The app tries again each time it starts."
+                    "cannot read that storage unless the phone is rooted. The app asks the keystore again each time " +
+                    "it starts and each time it saves something, and encrypts everything once a key can be made."
             )
         }
     }

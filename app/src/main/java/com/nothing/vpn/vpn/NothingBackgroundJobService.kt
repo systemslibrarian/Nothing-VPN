@@ -7,6 +7,7 @@ import android.app.job.JobService
 import android.content.ComponentName
 import android.content.Context
 import com.nothing.vpn.data.AppSettingsState
+import com.nothing.vpn.data.Replaced
 import com.nothing.vpn.data.VpnDatabase
 import com.nothing.vpn.data.VpnPreferencesStore
 import com.nothing.vpn.data.withMeta
@@ -103,6 +104,9 @@ class NothingBackgroundJobService : JobService() {
             val prefs = VpnPreferencesStore(context)
             val settings = prefs.loadSettings()
             if (!settings.subAutoUpdate) return
+            // What a refresh brings could not be saved, so nothing is fetched, and nothing is
+            // removed to make room for it.
+            if (VpnDatabase.getInstance(context).protection().whatStopsSaving() != null) return
 
             val dao = VpnDatabase.getInstance(context).vpnDao()
             val existing = dao.getAllServersOnce()
@@ -153,12 +157,8 @@ class NothingBackgroundJobService : JobService() {
                 }
             )
             result.onSuccess { ranked ->
-                if (settings.subReplaceExisting) {
-                    dao.deleteFetchedServers()
-                }
-                dao.clearSelection()
                 val marked = ranked.mapIndexed { idx, srv -> srv.copy(isSelected = idx == 0) }
-                dao.insertServers(marked)
+                dao.replaceServers(marked, if (settings.subReplaceExisting) Replaced.Fetched else Replaced.None)
             }
         }
     }

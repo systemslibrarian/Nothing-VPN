@@ -52,10 +52,21 @@ sealed interface Removal {
     data class Done(val items: Int, val state: StorageState) : Removal
 }
 
-/** What the Privacy Center can ask about the protection of saved servers, and the two things it can do. */
+/** What the app can ask about the protection of saved servers, and the two things the Privacy Center can do. */
 interface SavedDataProtection {
     /** The current state. Emits again whenever it changes. */
     val report: Flow<StorageReport>
+
+    /**
+     * What stands in the way of saving something new, or null when nothing does. Asks Android's
+     * keystore afresh when the key is not in hand.
+     *
+     * A server's password or key is never written unencrypted while a key exists, so nothing new
+     * is saved while that key is out of reach ([StorageState.KEY_UNREADABLE]) or gone
+     * ([StorageState.KEY_LOST]). Those are the two answers other than null. Once it answers null
+     * it goes on doing so for as long as the app runs.
+     */
+    suspend fun whatStopsSaving(): StorageState?
 
     /** Asks Android's keystore for the key again now, instead of at the next minute. Changes nothing else. */
     suspend fun retryKey(): StorageState
@@ -79,7 +90,11 @@ interface SavedDataProtection {
  *
  * A row whose secrets cannot be opened is left out of every answer and counted in [report]. It is
  * never changed or deleted here except by [removeUnreadable], so that a keystore that fails for a
- * while costs nothing once it works again.
+ * while costs nothing once it works again. That holds for the calls that delete everything or
+ * replace a list too: they delete what the app can see.
+ *
+ * Nothing that carries a secret is written while a key exists and cannot be used: those calls
+ * then store nothing and answer false ([whatStopsSaving] says so beforehand).
  */
 internal class SealedVpnDao(
     context: Context,
@@ -133,6 +148,12 @@ internal class SealedVpnDao(
             )
         }.distinctUntilChanged().flowOn(Dispatchers.IO)
 
+    override suspend fun whatStopsSaving(): StorageState? = withContext(Dispatchers.IO) {
+        if (cipher.canStore(askAgain = true)) return@withContext null
+        // Read after the question: a key that arrived in between stands in nobody's way.
+        cipher.state().takeIf { it == StorageState.KEY_UNREADABLE || it == StorageState.KEY_LOST }
+    }
+
     override suspend fun retryKey(): StorageState = withContext(Dispatchers.IO) {
         val state = cipher.retryNow()
         recount()
@@ -158,13 +179,25 @@ internal class SealedVpnDao(
         block()
     }
 
+    /**
+     * For what carries a secret. The keystore is asked afresh first when the key is not in hand,
+     * so that nothing is turned away, or stored unencrypted on a phone that has no key, on an
+     * answer from a minute ago.
+     *
+     * @return false when nothing was stored, because a key exists and cannot be used
+     */
+    private suspend fun store(block: suspend () -> Boolean): Boolean = io {
+        cipher.canStore(askAgain = true) && block()
+    }
+
     // ------------------------------------------------------------------ sealing and opening
 
-    private fun seal(server: ServerEntity): ServerEntity = server.copy(
-        uuidOrPassword = cipher.seal(Purpose.CREDENTIAL, server.uuidOrPassword),
-        rawConfigJson = cipher.seal(Purpose.CONFIG, server.rawConfigJson),
-        shareUri = cipher.seal(Purpose.LINK, server.shareUri),
-        subscriptionUrl = cipher.seal(Purpose.SERVER_SUBSCRIPTION, server.subscriptionUrl)
+    /** The row as it is stored, or null when its secrets must not be stored now. */
+    private fun seal(server: ServerEntity): ServerEntity? = server.copy(
+        uuidOrPassword = cipher.seal(Purpose.CREDENTIAL, server.uuidOrPassword) ?: return null,
+        rawConfigJson = cipher.seal(Purpose.CONFIG, server.rawConfigJson) ?: return null,
+        shareUri = cipher.seal(Purpose.LINK, server.shareUri) ?: return null,
+        subscriptionUrl = cipher.seal(Purpose.SERVER_SUBSCRIPTION, server.subscriptionUrl) ?: return null
     )
 
     private fun open(row: ServerEntity): ServerEntity? {
@@ -175,8 +208,8 @@ internal class SealedVpnDao(
         return row.copy(uuidOrPassword = credential, rawConfigJson = config, shareUri = link, subscriptionUrl = subscription)
     }
 
-    private fun seal(subscription: SubscriptionEntity): SubscriptionEntity =
-        subscription.copy(url = cipher.seal(Purpose.SUBSCRIPTION_URL, subscription.url))
+    private fun seal(subscription: SubscriptionEntity): SubscriptionEntity? =
+        subscription.copy(url = cipher.seal(Purpose.SUBSCRIPTION_URL, subscription.url) ?: return null)
 
     private fun open(row: SubscriptionEntity): SubscriptionEntity? {
         val url = cipher.open(Purpose.SUBSCRIPTION_URL, row.url) ?: return null
@@ -315,11 +348,47 @@ internal class SealedVpnDao(
 
     override suspend fun getAllServersOnce(): List<ServerEntity> = io { openServers(stored.getAllServersOnce()) }
 
-    override suspend fun insertServers(servers: List<ServerEntity>) = io { stored.insertServers(servers.map(::seal)) }
+    override suspend fun insertServers(servers: List<ServerEntity>): Boolean = store {
+        // All of them or none: a list is not stored by halves.
+        val sealed = ArrayList<ServerEntity>(servers.size)
+        for (server in servers) sealed += seal(server) ?: return@store false
+        stored.insertServers(sealed)
+        true
+    }
 
-    override suspend fun insertServer(server: ServerEntity): Long = io { stored.insertServer(seal(server)) }
+    override suspend fun insertServer(server: ServerEntity): Long {
+        var id = VpnDao.NOT_STORED
+        store {
+            val sealed = seal(server) ?: return@store false
+            id = stored.insertServer(sealed)
+            true
+        }
+        return id
+    }
 
-    override suspend fun updateServer(server: ServerEntity) = io { stored.updateServer(seal(server)) }
+    override suspend fun replaceServers(servers: List<ServerEntity>, replaced: Replaced): Boolean = store {
+        // Encrypted before anything is touched: what cannot be stored replaces nothing.
+        val sealed = ArrayList<ServerEntity>(servers.size)
+        for (server in servers) sealed += seal(server) ?: return@store false
+        db.withTransaction {
+            val old = when (replaced) {
+                Replaced.None -> emptyList()
+                Replaced.Fetched -> visibleServerIds(fetchedOnly = true)
+                Replaced.All -> visibleServerIds(fetchedOnly = false)
+                is Replaced.FetchedOf -> serverIdsOf(replaced.subscriptionUrl, fetchedOnly = true)
+            }
+            deleteServers(old)
+            stored.clearSelection()
+            stored.insertServers(sealed)
+        }
+        true
+    }
+
+    override suspend fun updateServer(server: ServerEntity): Boolean = store {
+        val sealed = seal(server) ?: return@store false
+        stored.updateServer(sealed)
+        true
+    }
 
     override suspend fun updateServerGeo(id: Long, name: String, code: String, ip: String, display: String) =
         io { stored.updateServerGeo(id, name, code, ip, display) }
@@ -334,21 +403,32 @@ internal class SealedVpnDao(
 
     override suspend fun deleteServerById(serverId: Long) = io { stored.deleteServerById(serverId) }
 
-    override suspend fun deleteFetchedServers() = io { stored.deleteFetchedServers() }
+    override suspend fun deleteAllServers() = io {
+        db.withTransaction { deleteServers(visibleServerIds(fetchedOnly = false)) }
+    }
 
-    override suspend fun deleteAllServers() = io { stored.deleteAllServers() }
+    override suspend fun deleteServersBySubscription(url: String) = io {
+        db.withTransaction { deleteServers(serverIdsOf(url, fetchedOnly = false)) }
+    }
 
-    override suspend fun deleteFetchedServersForSubscription(url: String) = io { deleteServersOf(url, fetchedOnly = true) }
+    /**
+     * The servers the app can see. One that cannot be opened is in no list, so nobody who clears
+     * a list, and no refresh that replaces one, has asked for it to go. It may be waiting for a
+     * key that comes back, and is removed only by [removeUnreadable].
+     */
+    private suspend fun visibleServerIds(fetchedOnly: Boolean): List<Long> =
+        stored.getAllServersOnce()
+            .filter { (!fetchedOnly || !it.isCustom) && open(it) != null }
+            .map { it.id }
 
-    override suspend fun deleteServersBySubscription(url: String) = io { deleteServersOf(url, fetchedOnly = false) }
+    /** The servers of the subscription with this link. Found by opening each one's link, so a hidden one is never among them. */
+    private suspend fun serverIdsOf(url: String, fetchedOnly: Boolean): List<Long> =
+        stored.getSubscriptionRefs()
+            .filter { (!fetchedOnly || !it.isCustom) && cipher.open(Purpose.SERVER_SUBSCRIPTION, it.subscriptionUrl) == url }
+            .map { it.id }
 
-    private suspend fun deleteServersOf(url: String, fetchedOnly: Boolean) {
-        db.withTransaction {
-            val ids = stored.getSubscriptionRefs()
-                .filter { (!fetchedOnly || !it.isCustom) && cipher.open(Purpose.SERVER_SUBSCRIPTION, it.subscriptionUrl) == url }
-                .map { it.id }
-            ids.chunked(IDS_PER_STATEMENT).forEach { stored.deleteServersByIds(it) }
-        }
+    private suspend fun deleteServers(ids: List<Long>) {
+        ids.chunked(IDS_PER_STATEMENT).forEach { stored.deleteServersByIds(it) }
     }
 
     // ------------------------------------------------------------------ subscriptions
@@ -366,9 +446,21 @@ internal class SealedVpnDao(
         stored.getSubscriptionsOnce().firstNotNullOfOrNull { row -> open(row)?.takeIf { it.url == url } }
     }
 
-    override suspend fun insertSubscription(subscription: SubscriptionEntity): Long = io { stored.insertSubscription(seal(subscription)) }
+    override suspend fun insertSubscription(subscription: SubscriptionEntity): Long {
+        var id = VpnDao.NOT_STORED
+        store {
+            val sealed = seal(subscription) ?: return@store false
+            id = stored.insertSubscription(sealed)
+            true
+        }
+        return id
+    }
 
-    override suspend fun updateSubscription(subscription: SubscriptionEntity) = io { stored.updateSubscription(seal(subscription)) }
+    override suspend fun updateSubscription(subscription: SubscriptionEntity): Boolean = store {
+        val sealed = seal(subscription) ?: return@store false
+        stored.updateSubscription(sealed)
+        true
+    }
 
     override suspend fun deleteSubscriptionByUrl(url: String) = io {
         db.withTransaction {

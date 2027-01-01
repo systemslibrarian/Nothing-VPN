@@ -11,6 +11,7 @@ import com.nothing.vpn.data.AppSettingsState
 import com.nothing.vpn.data.FetchingProgressState
 import com.nothing.vpn.data.FetchingStage
 import com.nothing.vpn.data.Removal
+import com.nothing.vpn.data.Replaced
 import com.nothing.vpn.data.ServerEntity
 import com.nothing.vpn.data.ServerCategory
 import com.nothing.vpn.data.StorageReport
@@ -46,6 +47,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -53,6 +55,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.max
@@ -93,8 +96,15 @@ data class ConnectionTelemetryState(
     val preConnectionIp: String = ""
 )
 
+/**
+ * How long a message stays on screen: long enough to read. A short one keeps the time it always
+ * had, and a long one gets more, up to a limit.
+ */
+internal fun bannerMillis(message: String): Long = (message.length * 55L).coerceIn(2_400L, 9_000L)
+
 class VpnViewModel(application: Application) : AndroidViewModel(application) {
     private val dao = VpnDatabase.getInstance(application).vpnDao()
+    private val protection = VpnDatabase.getInstance(application).protection()
     private val prefsStore = VpnPreferencesStore(application)
     private val fetcher = V2RayParserAndFetcher()
 
@@ -219,6 +229,18 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             started = SharingStarted.WhileSubscribed(5000),
             initialValue = null
         )
+
+    /**
+     * False, with the reason on screen, while nothing new can be saved: a key exists for the saved
+     * servers and cannot be used, and nothing is stored unencrypted in its place. Asked before a
+     * server or a subscription is fetched, tested or changed, so that no work is done for nothing
+     * and nothing is removed to make room for what cannot be stored.
+     */
+    private suspend fun canSaveOrTell(): Boolean {
+        val inTheWay = protection.whatStopsSaving() ?: return true
+        showMessage(storageBlockedMessage(inTheWay))
+        return false
+    }
 
     /** The user gave up the saved servers that can no longer be opened. */
     fun removeUnreadableSavedServers() {
@@ -476,7 +498,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             if (configuredSubUrl.isNotBlank() && (existing.isEmpty() || _settings.value.subAutoUpdate)) {
                 runFetcherAutoFetchAndPingSweep(
                     returnScreen = VpnScreen.CONNECTED_HOME,
-                    showLoadingScreen = false
+                    showLoadingScreen = false,
+                    askedFor = false
                 )
             }
         }
@@ -505,6 +528,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     nowMs - lastAttemptAt >= retryGapMs &&
                     (enabledSubs.isNotEmpty() || fallbackUrls.isNotEmpty())
                 ) {
+                    // What a refresh brings could not be saved right now, so it waits.
+                    if (protection.whatStopsSaving() != null) continue
                     lastAttemptAt = nowMs
                     val result = fetcher.fetchMultipleSubscriptionsAndRankTop15(
                         subscriptions = enabledSubs,
@@ -527,12 +552,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                         onSubscriptionMeta = ::saveSubscriptionMeta
                     )
                     result.onSuccess { ranked ->
-                        if (current.subReplaceExisting) {
-                            dao.deleteFetchedServers()
-                        }
-                        dao.clearSelection()
                         val marked = ranked.mapIndexed { index, srv -> srv.copy(isSelected = index == 0) }
-                        dao.insertServers(marked)
+                        dao.replaceServers(marked, if (current.subReplaceExisting) Replaced.Fetched else Replaced.None)
                     }
                 }
             }
@@ -634,8 +655,14 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                         autoConnectAfterFetch = true
                     )
                 } else {
-                    requestAddServer(AddServerRequest.MENU)
-                    showMessage("Add a server first")
+                    viewModelScope.launch {
+                        // No server in the list can also mean that they are all there and cannot
+                        // be opened. Then adding one is not the way out, and is not possible.
+                        if (canSaveOrTell()) {
+                            requestAddServer(AddServerRequest.MENU)
+                            showMessage("Add a server first")
+                        }
+                    }
                 }
                 return
             }
@@ -692,14 +719,26 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         startAndroidVpnService(updatedServer)
     }
 
+    /**
+     * @param askedFor false for the refresh the app does by itself when it opens, which says
+     *   nothing when it cannot run
+     */
     fun runFetcherAutoFetchAndPingSweep(
         returnScreen: VpnScreen = VpnScreen.SERVER_LIST,
         autoConnectAfterFetch: Boolean = false,
-        showLoadingScreen: Boolean = false
+        showLoadingScreen: Boolean = false,
+        askedFor: Boolean = true
     ) {
         fetchSweepJob?.cancel()
         fetchSweepJob = viewModelScope.launch {
             try {
+                // Nothing that is fetched could be saved, and nothing is removed to make room for
+                // it. Said only to someone who asked for this, not at the app's own start.
+                val inTheWay = protection.whatStopsSaving()
+                if (inTheWay != null) {
+                    if (askedFor) showMessage(storageBlockedMessage(inTheWay))
+                    return@launch
+                }
                 val subs = dao.getSubscriptionsOnce().filter { it.isEnabled && it.url.isNotBlank() }
                 val fallbackUrls = listOfNotNull(_settings.value.activeSubscriptionUrl.trim().takeIf { it.isNotBlank() })
 
@@ -756,21 +795,22 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
                 subResult.fold(
                     onSuccess = { rankedTop15 ->
-                        if (_settings.value.subReplaceExisting) {
-                            dao.deleteFetchedServers()
-                        }
-                        dao.clearSelection()
                         val withSelected = rankedTop15.mapIndexed { idx, srv ->
                             srv.copy(isSelected = idx == 0)
                         }
-                        dao.insertServers(withSelected)
+                        val stored = dao.replaceServers(
+                            withSelected,
+                            if (_settings.value.subReplaceExisting) Replaced.Fetched else Replaced.None
+                        )
+                        // Not stored: the list is as it was, and the reason is on screen.
+                        if (!stored) canSaveOrTell()
 
                         if (showLoadingScreen && _currentScreen.value == VpnScreen.SPLASH_FETCHING) {
                             _screenStack.value = listOf(VpnScreen.CONNECTED_HOME, returnScreen).distinct()
                             _currentScreen.value = returnScreen
                         }
 
-                        val fastest = withSelected.firstOrNull()
+                        val fastest = withSelected.firstOrNull().takeIf { stored }
                         if (autoConnectAfterFetch && fastest != null) {
                             val savedFirst = dao.getAllServersOnce().firstOrNull { it.isSelected } ?: fastest
                             connectToServer(savedFirst)
@@ -791,9 +831,9 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                                 _fetchingStatusMessage.value = step
                             }
                             if (reRanked.isNotEmpty()) {
-                                dao.deleteAllServers()
-                                dao.insertServers(
-                                    reRanked.mapIndexed { index, srv -> srv.copy(isSelected = index == 0) }
+                                dao.replaceServers(
+                                    reRanked.mapIndexed { index, srv -> srv.copy(isSelected = index == 0) },
+                                    Replaced.All
                                 )
                             }
                             if (showLoadingScreen && _currentScreen.value == VpnScreen.SPLASH_FETCHING) {
@@ -852,11 +892,11 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        updateSettings { it.copy(activeSubscriptionUrl = input) }
-        navigateTo(VpnScreen.SPLASH_FETCHING)
-
         fetchSweepJob?.cancel()
         fetchSweepJob = viewModelScope.launch {
+            if (!canSaveOrTell()) return@launch
+            updateSettings { it.copy(activeSubscriptionUrl = input) }
+            navigateTo(VpnScreen.SPLASH_FETCHING)
             try {
                 _fetchingStatusMessage.value = "Connecting to subscription feed…"
                 _fetchingProgress.value = FetchingProgressState(
@@ -886,18 +926,17 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
                 fetchResult.fold(
                     onSuccess = { nodes ->
-                        if (_settings.value.subReplaceExisting) {
-                            dao.deleteFetchedServersForSubscription(input)
-                        }
-                        dao.clearSelection()
-                        dao.insertServers(
-                            nodes.mapIndexed { index, srv -> srv.copy(pingMs = 0, isSelected = index == 0) }
+                        val stored = dao.replaceServers(
+                            nodes.mapIndexed { index, srv -> srv.copy(pingMs = 0, isSelected = index == 0) },
+                            if (_settings.value.subReplaceExisting) Replaced.FetchedOf(input) else Replaced.None
                         )
+                        // Not stored: the list is as it was, and the reason is on screen.
+                        if (!stored) canSaveOrTell()
                         if (_currentScreen.value == VpnScreen.SPLASH_FETCHING) {
                             _screenStack.value = listOf(VpnScreen.CONNECTED_HOME, VpnScreen.SERVER_LIST)
                             _currentScreen.value = VpnScreen.SERVER_LIST
                         }
-                        testSubscriptionServersInBackground(input)
+                        if (stored) testSubscriptionServersInBackground(input)
                     },
                     onFailure = { err ->
                         _addServerRequest.value = AddServerRequest.SUBSCRIPTION
@@ -983,6 +1022,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
+            if (!canSaveOrTell()) return@launch
             val parsed = fetcher.parseImportPayload(trimmed, isCustom = true)
             if (parsed.isEmpty()) {
                 showMessage("No valid server link or config found")
@@ -998,11 +1038,13 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 showMessage(offlineOr(MSG_NO_SERVERS_REACHABLE))
                 return@launch
             }
-            dao.clearSelection()
             val toInsert = benchmarked.mapIndexed { idx, server ->
                 server.copy(isSelected = idx == 0)
             }
-            dao.insertServers(toInsert)
+            if (!dao.replaceServers(toInsert, Replaced.None)) {
+                canSaveOrTell()
+                return@launch
+            }
             navigateTo(VpnScreen.SERVER_LIST)
         }
     }
@@ -1023,6 +1065,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         grpcServiceName: String = ""
     ) {
         viewModelScope.launch {
+            if (!canSaveOrTell()) return@launch
             if (rawJsonInput.trim().startsWith("{")) {
                 val parsedFromJson = fetcher.parseRawXrayJson(rawJsonInput.trim(), isCustom = true)
                 if (parsedFromJson.isEmpty()) {
@@ -1035,9 +1078,11 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     showMessage(offlineOr("${candidate.host}:${candidate.port} unreachable"))
                     return@launch
                 }
-                dao.clearSelection()
                 val verified = candidate.copy(pingMs = verifiedPing, isSelected = true, isCustom = true)
-                dao.insertServer(verified)
+                if (!dao.replaceServers(listOf(verified), Replaced.None)) {
+                    canSaveOrTell()
+                    return@launch
+                }
                 _selectedCategory.value = ServerCategory.DEFAULT_KEY
                 navigateTo(VpnScreen.SERVER_LIST)
                 showMessage("Added ${verified.countryName} · $verifiedPing ms")
@@ -1108,8 +1153,10 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 enriched.copy(rawConfigJson = generatedJson, isCustom = true)
             }
-            dao.clearSelection()
-            dao.insertServer(finalServer)
+            if (!dao.replaceServers(listOf(finalServer), Replaced.None)) {
+                canSaveOrTell()
+                return@launch
+            }
             _selectedCategory.value = ServerCategory.DEFAULT_KEY
             navigateTo(VpnScreen.SERVER_LIST)
         }
@@ -1248,6 +1295,26 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        /** What the banner says after every server in the list was deleted. [kept] could not be opened and stayed. */
+        internal fun allClearedMessage(kept: Int): String = when (kept) {
+            0 -> "All servers cleared"
+            1 -> "All servers in the list cleared. 1 that cannot be opened was kept; see Privacy Center."
+            else -> "All servers in the list cleared. $kept that cannot be opened were kept; see Privacy Center."
+        }
+
+        /**
+         * What the banner says when something could not be saved, fetched or opened because a key
+         * exists for the saved servers and cannot be used. [state] is what stands in the way.
+         */
+        internal fun storageBlockedMessage(state: StorageState): String = when (state) {
+            StorageState.KEY_LOST ->
+                "The key for your saved servers is gone, so nothing can be opened or saved. " +
+                    "Make a new key in Settings, under Privacy Center."
+            else ->
+                "Android's keystore is not handing over the key for your saved servers, so nothing can be " +
+                    "opened or saved right now. Try again in a moment, or see Privacy Center."
+        }
+
         /** What the banner says after the user asked the keystore for the key again. */
         internal fun keyRetryMessage(state: StorageState): String = when (state) {
             StorageState.ENCRYPTED -> "The key is back. Your saved servers can be opened again."
@@ -1309,6 +1376,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
+            // The editor stays open with the text in it when the change cannot be saved.
+            if (!canSaveOrTell()) return@launch
             dao.updateServer(server.copy(rawConfigJson = updatedJson.trim()))
             _inspectingJsonServer.value = null
         }
@@ -1331,14 +1400,15 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             lastSpeedMbps = if (sameEndpoint) server.lastSpeedMbps else parsed.lastSpeedMbps,
             lastAliveAt = if (sameEndpoint) server.lastAliveAt else parsed.lastAliveAt
         )
-        val oldKey = server.favoriteKey()
-        val newKey = updated.favoriteKey()
-        if (oldKey != newKey && oldKey in _favoriteKeys.value) {
-            val moved = (_favoriteKeys.value - oldKey) + newKey
-            _favoriteKeys.value = moved
-            prefsStore.saveFavoriteKeys(moved)
-        }
         viewModelScope.launch {
+            if (!canSaveOrTell()) return@launch
+            val oldKey = server.favoriteKey()
+            val newKey = updated.favoriteKey()
+            if (oldKey != newKey && oldKey in _favoriteKeys.value) {
+                val moved = (_favoriteKeys.value - oldKey) + newKey
+                _favoriteKeys.value = moved
+                prefsStore.saveFavoriteKeys(moved)
+            }
             dao.updateServer(updated)
         }
         return null
@@ -1432,7 +1502,9 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             prefsStore.clearActiveTunnelSnapshot()
             _telemetry.value = ConnectionTelemetryState()
             dao.deleteAllServers()
-            showMessage("All servers cleared")
+            // Servers that cannot be opened are in no list and were not among those to delete.
+            val kept = withTimeoutOrNull(2_000) { protection.report.first() }?.unreadableServers ?: 0
+            showMessage(allClearedMessage(kept))
         }
     }
 

@@ -52,6 +52,10 @@ class StorageCipherTest {
 
     private val secret = "trojan://correct-horse-battery@nl.example.org:8443?security=tls#NL"
 
+    /** The stored form of [text], for the tests in which it must be possible to store it. */
+    private fun StorageCipher.sealed(purpose: String, text: String): String =
+        seal(purpose, text) ?: error("not stored: the cipher is ${state()}")
+
     @Before
     fun setUp() {
         keyFile.delete()
@@ -69,7 +73,7 @@ class StorageCipherTest {
     @Test
     fun `a value comes back as it went in and cannot be read in between`() {
         val cipher = cipher()
-        val stored = cipher.seal(Purpose.LINK, secret)
+        val stored = cipher.sealed(Purpose.LINK, secret)
 
         assertEquals(StorageState.ENCRYPTED, cipher.state())
         assertTrue(cipher.isSealed(stored))
@@ -82,7 +86,7 @@ class StorageCipherTest {
     @Test
     fun `the same value never looks the same twice`() {
         val cipher = cipher()
-        val stored = (1..50).map { cipher.seal(Purpose.CREDENTIAL, "the-same-password") }
+        val stored = (1..50).map { cipher.sealed(Purpose.CREDENTIAL, "the-same-password") }
         assertEquals(50, stored.toSet().size)
         stored.forEach { assertEquals("the-same-password", cipher.open(Purpose.CREDENTIAL, it)) }
     }
@@ -90,7 +94,7 @@ class StorageCipherTest {
     @Test
     fun `it is AES-256-GCM with a 96-bit nonce, a 128-bit tag and the purpose authenticated`() {
         val cipher = cipher()
-        val stored = cipher.seal(Purpose.CONFIG, secret)
+        val stored = cipher.sealed(Purpose.CONFIG, secret)
         val storageKey = keystore.lastStorageKey!!
         assertEquals("a 256-bit key", 32, storageKey.size)
 
@@ -106,7 +110,7 @@ class StorageCipherTest {
     @Test
     fun `a value opens only for the purpose it was stored for`() {
         val cipher = cipher()
-        val stored = cipher.seal(Purpose.LINK, secret)
+        val stored = cipher.sealed(Purpose.LINK, secret)
         assertNull(cipher.open(Purpose.SUBSCRIPTION_URL, stored))
         assertNull(cipher.open(Purpose.CREDENTIAL, stored))
         assertEquals(secret, cipher.open(Purpose.LINK, stored))
@@ -115,7 +119,7 @@ class StorageCipherTest {
     @Test
     fun `a value that was changed on disk does not open`() {
         val first = cipher()
-        val stored = first.seal(Purpose.LINK, secret)
+        val stored = first.sealed(Purpose.LINK, secret)
         // The last character is left alone: it can carry spare bits that are not part of the value.
         val places = listOf(15, 20, 31, stored.length / 2, stored.length - 23, stored.length - 2)
         fun changedAt(index: Int) = stored.substring(0, index) + (if (stored[index] == 'A') 'B' else 'A') + stored.substring(index + 1)
@@ -137,7 +141,7 @@ class StorageCipherTest {
     @Test
     fun `nothing is stored for nothing`() {
         val cipher = cipher()
-        assertEquals("", cipher.seal(Purpose.LINK, ""))
+        assertEquals("", cipher.sealed(Purpose.LINK, ""))
         assertEquals("", cipher.open(Purpose.LINK, ""))
         assertEquals("", cipher.sealStored(Purpose.LINK, ""))
         assertEquals("an empty value never wakes the keystore", 0, keystore.wraps)
@@ -147,7 +151,7 @@ class StorageCipherTest {
     fun `long values and every kind of character survive`() {
         val cipher = cipher()
         val big = buildString { repeat(40_000) { append("{\"password\":\"päss-Ω-密码-🔑-$it\"}") } }
-        assertEquals(big, cipher.open(Purpose.CONFIG, cipher.seal(Purpose.CONFIG, big)))
+        assertEquals(big, cipher.open(Purpose.CONFIG, cipher.sealed(Purpose.CONFIG, big)))
     }
 
     // ------------------------------------------------------------ values from before encryption
@@ -168,7 +172,7 @@ class StorageCipherTest {
 
     @Test
     fun `the key is made once and found again at the next start`() {
-        val stored = cipher().seal(Purpose.LINK, secret)
+        val stored = cipher().sealed(Purpose.LINK, secret)
         assertTrue(keyFile.exists())
         val keyFileBefore = keyFile.readBytes()
 
@@ -182,7 +186,7 @@ class StorageCipherTest {
 
     @Test
     fun `the key file alone opens nothing`() {
-        val stored = cipher().seal(Purpose.LINK, secret)
+        val stored = cipher().sealed(Purpose.LINK, secret)
         val storageKey = keystore.lastStorageKey!!
         val file = keyFile.readBytes()
         assertFalse("the storage key is not in the file", file.toList().windowed(storageKey.size).any { it == storageKey.toList() })
@@ -196,7 +200,7 @@ class StorageCipherTest {
 
     @Test
     fun `a keystore that fails for a moment costs nothing`() {
-        val stored = cipher().seal(Purpose.LINK, secret)
+        val stored = cipher().sealed(Purpose.LINK, secret)
 
         keystore.failuresLeft = 2
         val cipher = cipher()
@@ -207,7 +211,7 @@ class StorageCipherTest {
 
     @Test
     fun `a keystore that keeps failing hides values until it works again and deletes nothing`() {
-        val stored = cipher().seal(Purpose.LINK, secret)
+        val stored = cipher().sealed(Purpose.LINK, secret)
         val file = keyFile.readBytes()
 
         keystore.failuresLeft = 100
@@ -216,10 +220,6 @@ class StorageCipherTest {
         assertEquals(StorageState.KEY_UNREADABLE, cipher.state())
         assertEquals(StorageState.KEY_UNREADABLE, cipher.stateFlow.value)
         assertArrayEquals(file, keyFile.readBytes())
-
-        // New values are not refused: they are stored the old way until the key is back.
-        val meanwhile = cipher.seal(Purpose.LINK, "vless://added-meanwhile@example.org:443")
-        assertEquals("vless://added-meanwhile@example.org:443", meanwhile)
 
         // It does not ask the keystore again at once...
         val unwrapsBefore = keystore.failuresLeft
@@ -231,13 +231,108 @@ class StorageCipherTest {
         now += 61_000
         assertEquals(secret, cipher.open(Purpose.LINK, stored))
         assertEquals(StorageState.ENCRYPTED, cipher.stateFlow.value)
-        assertEquals(meanwhile, cipher.open(Purpose.LINK, meanwhile))
-        assertTrue(cipher.isSealed(cipher.sealStored(Purpose.LINK, meanwhile)))
+    }
+
+    // ------------------------------------------------------------ nothing is stored without a key that exists
+
+    @Test
+    fun `while the key is out of reach nothing new is stored, in any form`() {
+        val stored = cipher().sealed(Purpose.LINK, secret)
+        val added = "vless://added-meanwhile@example.org:443"
+
+        keystore.failuresLeft = 1_000_000
+        val cipher = cipher()
+        assertEquals(StorageState.KEY_UNREADABLE, cipher.state())
+        assertFalse(cipher.canStore())
+        assertFalse("this is not a phone without a key", cipher.storesUnencrypted())
+        assertNull("not encrypted, and not as it is either", cipher.seal(Purpose.LINK, added))
+        assertNull(cipher.seal(Purpose.CREDENTIAL, "a-password"))
+        assertNull(cipher.sealBytes(Purpose.SUBSCRIPTION_CACHE, added.toByteArray()))
+        assertEquals("nothing to store is still nothing", "", cipher.seal(Purpose.LINK, ""))
+        assertEquals("what is stored in the clear is left as it is", added, cipher.sealStored(Purpose.LINK, added))
+
+        // However long it lasts.
+        now += 24 * 60 * 60_000L
+        assertNull(cipher.seal(Purpose.LINK, added))
+        assertFalse(cipher.canStore(askAgain = true))
+
+        // Once the keystore answers, what is added is encrypted like everything before it.
+        keystore.failuresLeft = 0
+        now += 61_000
+        val later = cipher.sealed(Purpose.LINK, added)
+        assertTrue(cipher.isSealed(later))
+        assertFalse(later.contains("added-meanwhile"))
+        assertTrue(cipher.canStore())
+        assertEquals(added, cipher.open(Purpose.LINK, later))
+        assertEquals(secret, cipher.open(Purpose.LINK, stored))
+    }
+
+    @Test
+    fun `with the key gone nothing new is stored until a new key is made`() {
+        cipher().sealed(Purpose.LINK, secret)
+
+        keystore.key = null // Android says it has no such key
+        val lost = cipher()
+        assertEquals(StorageState.KEY_LOST, lost.state())
+        assertFalse(lost.canStore())
+        assertFalse(lost.storesUnencrypted())
+        assertNull(lost.seal(Purpose.LINK, secret))
+        assertNull(lost.sealBytes(Purpose.SUBSCRIPTION_CACHE, secret.toByteArray()))
+        val asked = keystore.unwraps
+        assertFalse(lost.canStore(askAgain = true))
+        assertEquals("a key that is gone is not asked for again", asked, keystore.unwraps)
+
+        // The user has a new key made.
+        assertEquals(StorageState.ENCRYPTED, lost.reset())
+        assertTrue(lost.canStore())
+        assertTrue(lost.isSealed(lost.sealed(Purpose.LINK, secret)))
+    }
+
+    @Test
+    fun `before anything is turned away the keystore is asked once more`() {
+        cipher().sealed(Purpose.LINK, secret)
+
+        keystore.failuresLeft = 100
+        val cipher = cipher()
+        assertEquals(StorageState.KEY_UNREADABLE, cipher.state())
+
+        // The keystore is back, and the minute until it is asked by itself is far from over.
+        keystore.failuresLeft = 0
+        now += 10_000
+        assertFalse("nobody has asked it yet", cipher.canStore())
+        assertNull(cipher.seal(Purpose.LINK, secret))
+
+        // Whoever is about to store something asks now.
+        assertTrue(cipher.canStore(askAgain = true))
+        assertEquals(StorageState.ENCRYPTED, cipher.state())
+        assertTrue(cipher.isSealed(cipher.sealed(Purpose.LINK, secret)))
+    }
+
+    @Test
+    fun `the keystore is not asked again for every single thing that is to be stored`() {
+        cipher().sealed(Purpose.LINK, secret)
+
+        keystore.failuresLeft = 1_000_000
+        val cipher = cipher()
+        assertEquals(StorageState.KEY_UNREADABLE, cipher.state())
+
+        // A list of servers is stored one after the other, within the same moment.
+        val left = keystore.failuresLeft
+        repeat(200) { assertFalse(cipher.canStore(askAgain = true)) }
+        assertEquals("asked once a moment ago, and that answer stands", left, keystore.failuresLeft)
+
+        // A moment later it is asked again, once.
+        now += StorageCipher.ASK_AGAIN_GAP_MILLIS
+        assertFalse(cipher.canStore(askAgain = true))
+        val afterOneMore = keystore.failuresLeft
+        assertTrue("it was asked", afterOneMore < left)
+        repeat(200) { assertFalse(cipher.canStore(askAgain = true)) }
+        assertEquals(afterOneMore, keystore.failuresLeft)
     }
 
     @Test
     fun `a caller that cannot wait a minute can ask the keystore again at once`() {
-        val stored = cipher().seal(Purpose.TUNNEL_CONFIG, secret)
+        val stored = cipher().sealed(Purpose.TUNNEL_CONFIG, secret)
 
         val working = cipher()
         assertEquals(secret, working.open(Purpose.TUNNEL_CONFIG, stored))
@@ -263,7 +358,7 @@ class StorageCipherTest {
 
     @Test
     fun `a key that is gone for good is not said to be on its way back`() {
-        val stored = cipher().seal(Purpose.TUNNEL_CONFIG, secret)
+        val stored = cipher().sealed(Purpose.TUNNEL_CONFIG, secret)
 
         // Android says the key no longer exists.
         keystore.key = null
@@ -284,7 +379,7 @@ class StorageCipherTest {
 
     @Test
     fun `a lost key is not asked for again, and starting over makes a new one`() {
-        val old = cipher().seal(Purpose.LINK, secret)
+        val old = cipher().sealed(Purpose.LINK, secret)
         keystore.key = null // the keystore no longer has it
 
         val cipher = cipher()
@@ -295,7 +390,7 @@ class StorageCipherTest {
 
         assertEquals(StorageState.ENCRYPTED, cipher.reset())
         assertNull("the old value stays unreadable", cipher.open(Purpose.LINK, old))
-        val fresh = cipher.seal(Purpose.LINK, secret)
+        val fresh = cipher.sealed(Purpose.LINK, secret)
         assertTrue(cipher.isSealed(fresh))
         assertEquals(secret, cipher.open(Purpose.LINK, fresh))
         assertEquals(secret, cipher().open(Purpose.LINK, fresh))
@@ -303,7 +398,7 @@ class StorageCipherTest {
 
     @Test
     fun `a damaged key file is treated as a key that cannot be read, not replaced`() {
-        val stored = cipher().seal(Purpose.LINK, secret)
+        val stored = cipher().sealed(Purpose.LINK, secret)
         keyFile.writeBytes(byteArrayOf(1, 2, 3))
 
         val cipher = cipher()
@@ -316,7 +411,7 @@ class StorageCipherTest {
 
     @Test
     fun `a key file that cannot be read right now is asked for again and not given up`() {
-        val stored = cipher().seal(Purpose.TUNNEL_CONFIG, secret)
+        val stored = cipher().sealed(Purpose.TUNNEL_CONFIG, secret)
         val aside = File(keyFile.parentFile, "cipher-test.key.aside")
         assertTrue(keyFile.renameTo(aside))
         try {
@@ -328,7 +423,8 @@ class StorageCipherTest {
             assertTrue("nothing says the key is gone", cipher.keyMayReturn())
             assertEquals("the keystore was not asked to open nothing", 1, keystore.unwraps)
             assertEquals("no new key behind the user's back", 1, keystore.wraps)
-            assertEquals("a value written meanwhile is not lost", secret, cipher.open(Purpose.LINK, cipher.seal(Purpose.LINK, secret)))
+            assertNull("nothing is stored without the key while it may come back", cipher.seal(Purpose.LINK, secret))
+            assertFalse(cipher.canStore(askAgain = true))
 
             // It stays that way while reading keeps failing, and the next try waits a minute.
             assertEquals(StorageState.KEY_UNREADABLE, cipher.retryNow())
@@ -351,7 +447,7 @@ class StorageCipherTest {
 
     @Test
     fun `a key that is only out of reach is never given up`() {
-        val stored = cipher().seal(Purpose.LINK, secret)
+        val stored = cipher().sealed(Purpose.LINK, secret)
         val file = keyFile.readBytes()
         val keystoreKey = keystore.key!!.copyOf()
 
@@ -377,7 +473,7 @@ class StorageCipherTest {
 
     @Test
     fun `asking afresh before anything is deleted finds a key that has come back`() {
-        val stored = cipher().seal(Purpose.LINK, secret)
+        val stored = cipher().sealed(Purpose.LINK, secret)
 
         keystore.failuresLeft = 100
         val cipher = cipher()
@@ -403,7 +499,7 @@ class StorageCipherTest {
 
     @Test
     fun `a key still out of reach after the phone was restarted can be given up, once its keystore had time to come up`() {
-        val stored = cipher().seal(Purpose.LINK, secret)
+        val stored = cipher().sealed(Purpose.LINK, secret)
 
         boots = 7
         keystore.failuresLeft = 1_000_000
@@ -432,18 +528,19 @@ class StorageCipherTest {
         assertFalse(keyFile.exists())
         assertFalse(note.exists())
         assertNull("the old value stays unreadable", after.open(Purpose.LINK, stored))
+        assertTrue("with the key given up and none to be had, this is a phone without a key", after.storesUnencrypted())
         assertEquals("a new value is stored as it is", secret, after.seal(Purpose.LINK, secret))
 
         // Once the keystore works again a new key is made by itself.
         keystore.failuresLeft = 0
         now += 61_000
-        assertTrue(after.isSealed(after.seal(Purpose.LINK, secret)))
+        assertTrue(after.isSealed(after.sealed(Purpose.LINK, secret)))
         assertEquals(StorageState.ENCRYPTED, after.state())
     }
 
     @Test
     fun `a restart that brings the key back forgets that it was out of reach`() {
-        val stored = cipher().seal(Purpose.LINK, secret)
+        val stored = cipher().sealed(Purpose.LINK, secret)
 
         boots = 7
         keystore.failuresLeft = 1_000_000
@@ -467,7 +564,7 @@ class StorageCipherTest {
 
     @Test
     fun `when Android does not count the phone's starts, a key out of reach is not given up`() {
-        cipher().seal(Purpose.LINK, secret)
+        cipher().sealed(Purpose.LINK, secret)
 
         boots = null
         keystore.failuresLeft = 1_000_000
@@ -482,7 +579,7 @@ class StorageCipherTest {
 
     @Test
     fun `a lost key can be given up at once, and the keystore is asked once more first`() {
-        cipher().seal(Purpose.LINK, secret)
+        cipher().sealed(Purpose.LINK, secret)
 
         keystore.key = null // Android says it has no such key
         val lost = cipher()
@@ -523,6 +620,8 @@ class StorageCipherTest {
         assertFalse(keyFile.exists())
         assertEquals(KeyProtection.UNKNOWN, cipher.keyProtection())
 
+        assertTrue(cipher.canStore())
+        assertTrue("there is no key here to wait for", cipher.storesUnencrypted())
         assertEquals(secret, cipher.seal(Purpose.LINK, secret))
         assertEquals(secret, cipher.open(Purpose.LINK, secret))
         assertEquals(secret, cipher.sealStored(Purpose.LINK, secret))
@@ -530,7 +629,7 @@ class StorageCipherTest {
 
         // Text that happens to look like an encrypted value must not be mistaken for one later.
         for (odd in listOf("nvpn:sealed:v1:abc", "nvpn:clear:v1:abc")) {
-            val stored = cipher.seal(Purpose.CREDENTIAL, odd)
+            val stored = cipher.sealed(Purpose.CREDENTIAL, odd)
             assertNotEquals(odd, stored)
             assertEquals(odd, cipher.open(Purpose.CREDENTIAL, stored))
         }
@@ -544,16 +643,36 @@ class StorageCipherTest {
 
         keystore.broken = false
         now += 61_000
-        val stored = cipher.seal(Purpose.LINK, secret)
+        val stored = cipher.sealed(Purpose.LINK, secret)
         assertTrue(cipher.isSealed(stored))
         assertEquals(StorageState.ENCRYPTED, cipher.state())
+        assertFalse(cipher.storesUnencrypted())
         assertEquals(secret, cipher.open(Purpose.LINK, stored))
+    }
+
+    @Test
+    fun `before anything is stored unencrypted the keystore is asked once more to make a key`() {
+        keystore.broken = true
+        val cipher = cipher()
+        assertEquals(StorageState.KEYSTORE_UNAVAILABLE, cipher.state())
+        assertEquals("no key has been made yet", 0, keystore.wraps)
+
+        // The keystore comes up a few seconds later, long before it would be asked by itself.
+        keystore.broken = false
+        now += 5_000
+        assertEquals("nobody has asked it yet", secret, cipher.seal(Purpose.LINK, secret))
+
+        // Whoever is about to store something asks now, and so it is stored encrypted after all.
+        assertTrue(cipher.canStore(askAgain = true))
+        assertEquals(1, keystore.wraps)
+        assertEquals(StorageState.ENCRYPTED, cipher.state())
+        assertTrue(cipher.isSealed(cipher.sealed(Purpose.LINK, secret)))
     }
 
     @Test
     fun `the unit test machine has no Android Keystore, and the real wrapper copes`() {
         val cipher = StorageCipher(keyFile, AndroidKeystoreWrapper(), clock = { now }, pause = { })
-        val stored = cipher.seal(Purpose.LINK, secret)
+        val stored = cipher.sealed(Purpose.LINK, secret)
         assertEquals(secret, cipher.open(Purpose.LINK, stored))
         if (cipher.state() != StorageState.ENCRYPTED) {
             assertEquals(StorageState.KEYSTORE_UNAVAILABLE, cipher.state())
