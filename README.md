@@ -16,6 +16,8 @@ Nothing VPN connects your phone to VPN servers you provide, such as a subscripti
 
 It is built to show its work. There is no account, no backend and no tracking, and the app tells you what it knows about your connection and how it knows it.
 
+> **Licence needed.** This project does not have a licence yet, so its code cannot legally be reused or redistributed. See [Licence](#licence) for a request to the maintainer.
+
 ## Features
 
 - One-tap connect, with an option to pick the fastest server automatically
@@ -91,7 +93,33 @@ Every bundled component and its licence is listed in [THIRD_PARTY_NOTICES.md](TH
 
 ## Licence
 
-No licence has been published for this project's own code yet. Until one is, the usual open-source permissions to copy, change and redistribute it have not been granted. The bundled components keep their own licences.
+**This project does not have a licence yet, and it needs one.**
+
+No licence has been published for this project's own code. Until one is, every right stays with the author. You can read the code and fork it on GitHub, but the usual open-source permissions to copy, change, build on and redistribute it have not been granted. That holds back contributors, anyone who wants to rebuild the app to check it, and stores such as F-Droid, which only accept licensed software. The bundled components keep their own licences.
+
+### A request to the maintainer
+
+Please add a `LICENSE` file to the root of the repository. On GitHub, choose **Add file › Create new file**, type `LICENSE` as the name, then use **Choose a license template**.
+
+Only the author can make this choice. A few things bear on it (this is not legal advice):
+
+- **What the app already ships with.** AndroidLibXrayLite is LGPL-3.0, Xray-core is MPL-2.0, and the routing data packaged with the core is GPL-3.0 and CC-BY-SA-4.0. Those licences apply whatever is chosen. The full list is in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- **GPL-3.0 is the straightforward fit.** It is generally regarded as compatible with everything above and with the Apache-2.0 libraries the app uses, and comparable Xray clients such as v2rayNG use it. Modified versions have to stay open.
+- **A permissive licence, such as Apache-2.0 or MIT,** lets others reuse the app's own code with fewer conditions. The LGPL and GPL components would still carry their own obligations, which would need a closer look.
+
+Once a licence is chosen, this section should name it.
+
+## Next steps
+
+What is still open, most important first:
+
+1. **Choose a licence.** See [Licence](#licence). Publishing and packaging the app depend on it.
+2. **Run the release workflow for the first time.** It has been checked locally but has not run on GitHub yet. Add the signing secrets listed at the top of `.github/workflows/android.yml`, push a version tag, and confirm the published files verify as [SECURITY.md](SECURITY.md) describes.
+3. **Turn on private vulnerability reporting** in the repository's settings, under Code security. [SECURITY.md](SECURITY.md) asks reporters to use it.
+4. **Test on real phones with real servers.** Work through [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md) with one server of each type. The newest changes have so far been exercised on an emulator through a local SOCKS proxy.
+5. **Decide the default for online lookups.** They are on by default and can be switched off in Privacy Center. Off by default would be more private, at the cost of an emptier home screen and map until they are turned on.
+6. **Work through the engineering backlog.** Encrypt saved server credentials with the Android Keystore. Move the interface text into string resources so the app can be translated. Split the largest source files. Add Gradle dependency verification. Check the new pages with a screen reader.
+7. **Decide on the name.** The app is not affiliated with Nothing Technology Limited, and a name of its own would avoid confusion.
 
 ## Disclaimer
 
