@@ -114,7 +114,7 @@ Once a licence is chosen, this section should name it.
 What is still open, most important first:
 
 1. **Choose a licence.** See [Licence](#licence). Publishing and packaging the app depend on it.
-2. **Run the release workflow for the first time.** It has been checked locally but has not run on GitHub yet. Add the signing secrets listed at the top of `.github/workflows/android.yml`, push a version tag, and confirm the published files verify as [SECURITY.md](SECURITY.md) describes.
+2. **Publish a release through the workflow for the first time.** Its tests, lint and builds now run on GitHub for every pull request and every push to `main`. The release path has not run yet: signing with a real release key, the check that refuses a debug-signed release, the provenance attestation and the published GitHub Release. Add the signing secrets listed at the top of `.github/workflows/android.yml`, push a version tag, and confirm the published files verify as [SECURITY.md](SECURITY.md) describes.
 3. **Turn on private vulnerability reporting** in the repository's settings, under Code security. [SECURITY.md](SECURITY.md) asks reporters to use it.
 4. **Test on real phones with real servers.** Work through [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md) with one server of each type. The newest changes have so far been exercised on an emulator through a local SOCKS proxy.
 5. **Decide the default for online lookups.** They are on by default and can be switched off in Privacy Center. Off by default would be more private, at the cost of an emptier home screen and map until they are turned on.
